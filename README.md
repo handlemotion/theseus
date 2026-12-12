@@ -1,2 +1,226 @@
 # theseus
-Autoscaler for boat.dev sandboxes: grows a box when it runs out of memory or CPU, and shrinks it when idle.
+
+theseus is an autoscaler for [boat.dev](https://boat.dev) sandboxes. A sandbox starts on boat's `small` size (2 vCPU, 4 GB, $0.018/h), moves to a bigger size when it runs out of memory, and moves back when it has been idle for a while.
+
+boat cannot resize a running machine. The only way to change size is to stop the sandbox and resume it with a different `type`, which puts the same disk on a new machine. theseus does exactly that, and tries to make it painless: it decides when, checks first that the resume will be accepted, runs your hooks before and after, and never leaves a sandbox stopped if it can help it.
+
+It has two halves. An agent inside the sandbox watches memory and asks for a resize. A controller outside the sandbox holds the boat API key and does the stop and resume, because a stopped machine cannot resume itself.
+
+## Two-minute setup
+
+You need Node 20 or later and a boat API key. The key is read from `BOAT_API_KEY` and nowhere else; theseus never writes or logs it.
+
+```bash
+npm install -g github:handlemotion/theseus
+export BOAT_API_KEY=boat_...             # boat api-key create theseus --preset ci
+
+theseus install bx_abc12345 --dry-run    # put the agent in the sandbox
+theseus watch bx_abc12345 --dry-run      # be the controller; leave this running
+```
+
+With `--dry-run` both halves only report what they would do. Watch it for a day, then run the two commands again without the flag. `theseus status bx_abc12345` shows the size, the sizes your plan allows, how many starts you have left, and the last resizes.
+
+`theseus watch` polls the sandbox over the boat API every 5 seconds, so it needs no public URL and runs on a laptop, a small server or a CI runner. For something that reacts faster and survives restarts, see [Running the controller](#running-the-controller).
+
+## By hand
+
+```bash
+theseus grow bx_abc12345                 # one size up
+theseus grow bx_abc12345 --to large      # straight to a size
+theseus shrink bx_abc12345
+theseus run bx_abc12345 --min-gb 8 -- npm test
+```
+
+`theseus run` grows the sandbox if it has less than 8 GB, runs the command there, prints its output, goes back to the size it started on, and exits with the command's exit code.
+
+Inside the sandbox the same commands work without an id. They ask the controller, since the sandbox has no key of its own:
+
+```bash
+theseus status                           # what the agent sees and what it would do
+theseus grow                             # ask for one size up
+theseus run --min-gb 8 -- npm test       # queued, then run on the bigger machine
+theseus hold 45                          # no shrinking for 45 minutes
+```
+
+## How a resize goes
+
+1. The controller reads `GET /limits` and the sandbox, and decides whether the resize may happen: is the target size in your plan, is the sandbox inside its cooldown and daily budget, are there enough starts left. If not, nothing is touched.
+2. Checkpoint. Your hook scripts in `/etc/theseus/hooks/checkpoint.d` run inside the sandbox, then `sync`.
+3. Stop. boat saves the disk and removes the machine. theseus waits until boat reports the sandbox stopped.
+4. Resume on the new size. If boat refuses that size, theseus resumes on the old size instead. If boat says to wait (start limit, no machine free), it waits and tries again.
+5. When the sandbox is ready, the hooks in `/etc/theseus/hooks/resume.d` run.
+
+Each step is saved before it starts. If the controller dies halfway, the next `theseus watch` or `theseus serve` picks the resize up where it stopped.
+
+On boat's own numbers a stop takes some seconds and a resume is ready "in a few seconds, whatever the size of the disk". I could not measure this; see [What has been tested](#what-has-been-tested).
+
+## What survives a resize
+
+A resize is a reboot onto a different machine. boat's docs say so plainly, and theseus cannot change it.
+
+| | After a resize |
+| - | - |
+| Files in `/home/user`, folders you made at `/`, your changes in `/etc`, `/usr`, `/opt`, `/var`, `/root`, `/srv` | Kept |
+| Installed packages, enabled systemd services, Docker containers and named volumes | Kept. Services and containers that ran start again |
+| Running processes, memory, open terminals, SSH sessions | Gone |
+| `/tmp`, `/var/tmp`, `~/.cache`, the journal, the Docker build cache | Gone |
+| IP address and hostname | New. Public URLs from `boat host` stay the same |
+| The auto-stop clock | Starts again from the resume, with the same TTL |
+
+So a process comes back only if something starts it: a systemd service, a hook in `resume.d`, or `theseus run`, which records the command and starts it again from the beginning on the new machine. Nothing carries a process's memory across. A test run that was 80% done starts over.
+
+One boat detail matters for databases. A normal stop saves files whose size or time changed, and a database that writes through `mmap` can come back corrupt. Set `exactStop` to `true` if the sandbox runs SQLite or similar under load; boat then freezes programs and saves every file exactly. It is a few seconds slower and boat keeps the setting for later stops.
+
+## Hooks
+
+Hooks are executables in three folders inside the sandbox, run in name order:
+
+| Folder | When | Use it to |
+| - | - | - |
+| `/etc/theseus/hooks/checkpoint.d` | Before the stop | Save state, close a browser, tell a job to pause |
+| `/etc/theseus/hooks/resume.d` | On the new machine | Start work again |
+| `/etc/theseus/hooks/abort.d` | The resize was cancelled and the machine is still the same | Undo what checkpoint did |
+
+Each script gets `THESEUS_DIRECTION` (`grow` or `shrink`), `THESEUS_FROM`, `THESEUS_TO`, `THESEUS_REASON`, `THESEUS_OP_ID` and `THESEUS_STATE_DIR` (a folder on the disk that survives). Resume hooks also get `THESEUS_RESIZED` (`0` if the sandbox came back on its old size). A script owned by a normal user runs as that user. One script gets 30 seconds and all of them together 60.
+
+A checkpoint hook that exits with code 75 says "not now", and the resize is cancelled. That is ignored when the resize is urgent, because the machine is about to lose the process anyway.
+
+```bash
+# /etc/theseus/hooks/resume.d/10-dev-server
+#!/bin/sh
+cd /home/user/app && nohup npm run dev >/home/user/dev.log 2>&1 &
+```
+
+A host app that is the controller can use functions instead of scripts; see [As a library](#as-a-library).
+
+## When it grows and shrinks
+
+The agent samples every 2 seconds, and every half second once memory is tight. It asks to grow when one of these is true:
+
+- The kernel OOM killer fired on the machine. This is the floor: whatever else fails, the retry runs on a bigger machine.
+- At the rate memory is going, RAM and swap run out within 15 seconds, and less than 20% of RAM is available.
+- `MemAvailable` is at or below 10% and a quarter of swap is in use, for 10 seconds.
+- Memory PSI is high (`some` at 25% or `full` at 10%, avg10) for 10 seconds while less than 30% of RAM is available.
+
+I added the second rule after recording real traces. On a machine with fast swap, memory PSI stays under 1% until the moment the kernel kills something (`test/traces/oom-ramp.jsonl`), so PSI alone would have reacted to nothing. The rate rule asked for the bigger machine 10 seconds before the kill on that trace.
+
+It asks to shrink when all of this has held for 15 minutes without a break: memory in use (swap included) fits in 60% of the smaller size, memory PSI is near zero, busy CPU fits in 60% of the smaller size's vCPUs, and nothing holds the size (`theseus hold`, a running `theseus run` job, or your `canShrink` function).
+
+Three things keep it from flapping. The grow and shrink thresholds are far apart (grow near 90% of 4 GB, shrink only under 2.3 GB). There is a cooldown of 5 minutes between resizes, which only an urgent grow may skip. And every sandbox has a budget of 12 resizes per 24 hours.
+
+CPU pressure does not grow the machine unless you turn `grow.cpu.enabled` on. A resize ends the job that causes the pressure, and a CPU-bound job would have finished by itself.
+
+### Pausing before the kill
+
+With `freeze.enabled`, the agent pauses (SIGSTOP) the process group that holds the most memory when the kill looks seconds away, then asks for an urgent grow. I want to be exact about what this buys, because it is less than it sounds:
+
+- The paused process does not continue on the bigger machine. boat does not carry memory across a size change, so there is no SIGCONT after the resize. The process ends with the old machine like everything else.
+- What the pause does is stop the allocation. The kernel then does not get to pick a victim (which might be your editor session or the agent harness instead of the test runner), and the sandbox stays responsive enough for checkpoint hooks to run.
+- If no resize comes (the controller says no, or does not answer within `freeze.maxSec`, 120 seconds), the agent sends SIGCONT and the process carries on as before.
+
+The agent never pauses a group that contains a process whose name starts with an entry of `freeze.protect` (systemd, sshd, boat's own agent, Docker, theseus). Add your own agent harness to that list. A paused process misses heartbeats and timeouts, so leave this off unless the heavy process is a batch job. It is off by default.
+
+## Configuration
+
+One policy, as JSON. The controller takes it from `--policy FILE`, from `THESEUS_POLICY`, or from the library call. The agent reads `/etc/theseus/config.json` (`{ "policy": { ... } }`), which `theseus install` writes. `--min`, `--max` and `--dry-run` are shortcuts for the first three rows.
+
+| Option | Default | Meaning |
+| - | - | - |
+| `minSize` | `small` | Never shrink below this |
+| `maxSize` | `default` | Never grow above this. `large` needs boat's $100 plan and `xlarge` the $250 plan, so they are opt-in. If the plan does not include a size, theseus reads that from `/limits` and skips it without stopping anything |
+| `dryRun` | `false` | Report only. No stop, no resume, no pause |
+| `grow.onOomKill` | `true` | Grow after a kernel OOM kill |
+| `grow.horizonSec` | `15` | Grow when RAM and swap would run out within this many seconds. `0` turns it off |
+| `grow.availablePct` | `10` | "Low memory" means `MemAvailable` at or below this percent |
+| `grow.swapUsedPct` | `25` | ...with at least this percent of swap in use |
+| `grow.psiSomeAvg10` | `25` | Memory PSI `some` avg10 that counts as pressure |
+| `grow.psiFullAvg10` | `10` | Memory PSI `full` avg10 that counts as pressure |
+| `grow.psiMaxAvailablePct` | `30` | PSI and OOM kills only count while `MemAvailable` is at or below this. Above it, a memory-limited container is hitting its own limit |
+| `grow.sustainSec` | `10` | Low memory or pressure must last this long |
+| `grow.cpu.enabled` | `false` | Also grow on CPU pressure |
+| `grow.cpu.psiSomeAvg60` | `75` | CPU PSI `some` avg60 that counts |
+| `grow.cpu.sustainSec` | `180` | ...for this long |
+| `shrink.afterIdleMin` | `15` | Idle minutes before a shrink |
+| `shrink.fitPct` | `60` | Memory in use must fit in this percent of the smaller size |
+| `shrink.psiSomeAvg60` | `1` | Memory PSI must stay at or below this |
+| `shrink.cpuBusyPct` | `60` | Busy CPU must fit in this percent of the smaller size's vCPUs |
+| `cooldownSec` | `300` | Minimum gap between two resizes. A grow after a grow, and an urgent grow, skip it |
+| `maxResizesPerDay` | `12` | Per sandbox, in any 24 hours. Each resize costs one boat start |
+| `startReserve` | `10` | Refuse to resize when the account has fewer included starts than this left in the hour or day |
+| `payForStarts` | `false` | Allow a resize whose resume would be a paid extra start ($0.03 to $0.07) |
+| `exactStop` | `false` | Ask boat for an exact stop |
+| `freeze.enabled` | `false` | Pause the heaviest process group before an OOM kill |
+| `freeze.horizonSec` | `5` | Pause when memory would run out within this many seconds |
+| `freeze.availablePct` | `4` | Or when this little RAM is left and swap is nearly full |
+| `freeze.maxSec` | `120` | Let paused processes run again after this long |
+| `freeze.minSharePct` | `25` | Only pause a group that holds this share of the memory in use |
+| `freeze.protect` | see `src/policy.ts` | Name prefixes that are never paused |
+| `timeouts.checkpointSec` | `60` | All checkpoint hooks together |
+| `timeouts.hookSec` | `30` | One hook script |
+| `timeouts.stopSec` | `360` | Wait this long for the stop, then cancel it |
+| `timeouts.resumeSec` | `300` | Keep trying the new size this long, then fall back to the old one |
+
+The agent's config file also takes `sandboxId`, `sampleSec`, `notify.url` and `notify.secret` (where to send requests), `notify.command` (a shell command that gets each request as JSON on stdin) and `source.cgroup` (watch one cgroup instead of the machine).
+
+`theseus record --seconds 600 --out trace.jsonl` writes what the agent sees, and `theseus replay trace.jsonl --policy p.json` shows what a policy would have done with it. That is the way to tune thresholds for your workload.
+
+## Running the controller
+
+The controller is whatever holds the API key and calls boat. There are three ways to run it.
+
+`theseus watch <id>...` pulls. It reads the agent's status file through boat's command API and acts on what it finds. Add `--metrics` and it also decides from boat's own 30-second metrics, which works with no agent in the sandbox at all, though it is too slow to get ahead of an OOM kill.
+
+`theseus serve --port 8787` receives. The agent POSTs a signed request (HMAC-SHA256 with a shared secret) the moment it wants a resize. Install with `theseus install <id> --url https://your-host` and set `THESEUS_SECRET` on the server to the secret that command prints.
+
+A host app can be the controller itself through the library; see [As a library](#as-a-library).
+
+A sandbox that started with a boat network policy can only call the boat API as itself, and an outbound `deny` policy blocks the POST to your receiver. Pull mode works there, because the controller calls boat and nothing has to leave the sandbox.
+
+## As a library
+
+```ts
+import { Controller, createBoatClient, kvStore } from "@handlemotion/theseus";
+
+const controller = new Controller({
+  boat: createBoatClient({ apiKey: env.BOAT_API_KEY }),
+  store: kvStore(env.THESEUS_KV),
+  policy: (sandboxId) => ({ minSize: "small", maxSize: "default" }),
+  hooks: {
+    beforeStop: async ({ sandboxId, to }) => { /* save what the new machine needs */ },
+    afterResume: async ({ sandboxId, resized }) => { /* carry on */ },
+    canShrink: ({ sandboxId }) => !isBusy(sandboxId),
+  },
+  onEvent: (e) => console.log(e.sandboxId, e.message),
+});
+
+const reply = await controller.request({ sandboxId, direction: "grow", reason: "oom_kill", urgent: true });
+if (reply.action === "resizing") await controller.settle(sandboxId);   // or call advance() from a cron or alarm
+```
+
+The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The agent and a file store are in `@handlemotion/theseus/node`. The decision engine (`step`) is a pure function over samples, if you want to run it somewhere else. Nothing in theseus sends data anywhere except to the boat API and to the controller URL you configure.
+
+## What it cannot do
+
+- Resize without a restart. Every resize ends every process in the sandbox.
+- Get ahead of a fast allocation. On the recorded trace of 150 MB/s into a 1 GB limit with no swap, the request went out 2 seconds before the kill, which is not enough to stop and resume anything. The OOM kill still triggers the grow, so the second attempt gets the bigger machine.
+- Tell a climb that stops at 87% from one that does not. It will sometimes grow a machine that would have been fine (`test/traces/plateau-93.jsonl` is such a case).
+- Shrink below the data on the disk. `small` and `default` have 51 GB, `large` 111 GB. boat refuses a resume onto a size that cannot hold the disk; theseus then resumes on the old size and that resize still costs a start.
+- Keep the auto-stop deadline. boat restarts the clock at every resume.
+- Recover from a refusal that only a person can fix. If boat will not resume the sandbox at all (unpaid account, revoked key), theseus reports it as stranded and stops trying. `boat resume <id>` after fixing the cause brings it back; the disk is kept for at least 14 days.
+- Coordinate several controllers. Two controllers for one sandbox need a store that serializes them (a Durable Object does; plain KV or files do not).
+
+## What has been tested
+
+The decision logic runs against six traces recorded from the kernel on a boat sandbox on 2026-12-12 (`scripts/record-traces.sh`): two real OOM kills, a plateau, build-like bursts, an idle machine, and a container hitting its own limit. The parsers, the size ladder, the budget and the start-limit rules have unit tests.
+
+Nothing has run against the real boat API yet. I had no boat API key: the sandbox I worked in has none, and the vault had none. So the stop, the resume on another size, the timings and the fallback paths are written from boat's documentation and are unverified against the real service.
+
+## Development
+
+```bash
+npm install
+npm run check        # lint, typecheck, tests
+npm run build        # dist/theseus.mjs (one file) and dist/lib
+```
+
+Tests need Node 22.18 or later, because they run the TypeScript sources directly. MIT licence.

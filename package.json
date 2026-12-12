@@ -1,0 +1,50 @@
+{
+  "name": "@handlemotion/theseus",
+  "version": "0.1.0",
+  "description": "Autoscaler for boat.dev sandboxes: start small, grow under memory pressure, shrink when idle.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/handlemotion/theseus.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "theseus": "dist/theseus.mjs"
+  },
+  "main": "./dist/lib/index.js",
+  "types": "./dist/lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/lib/index.d.ts",
+      "default": "./dist/lib/index.js"
+    },
+    "./node": {
+      "types": "./dist/lib/node/index.d.ts",
+      "default": "./dist/lib/node/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "docs"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "check": "npm run lint && npm run typecheck && npm test",
+    "prepare": "node scripts/build.mjs",
+    "lint": "biome lint ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/node": "^24.19.5",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}
