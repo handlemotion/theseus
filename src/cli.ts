@@ -570,11 +570,11 @@ async function cmdHook(event: string | undefined): Promise<void> {
   if (event === 'checkpoint') {
     if (!info.opId || !info.direction || !info.from || !info.to) throw new UsageError('theseus hook checkpoint needs the resize as JSON on stdin');
     const r = await hookCheckpoint(paths, policy, { opId: info.opId, direction: info.direction, from: info.from, to: info.to, reason: info.reason ?? 'manual', urgent: info.urgent }, log);
-    out(JSON.stringify({ theseus: 'hook', event, ran: r.ran, failed: r.failed, veto: r.veto }));
+    out(JSON.stringify({ theseus: 'hook', event, ran: r.ran, failed: r.failed, timedOut: r.runs.filter((x) => x.timedOut).length, veto: r.veto }));
   } else if (event === 'resume') {
     const size = sizeFromMemTotalKb(new Sampler().read().memTotalKb);
     const r = await hookResume(paths, policy, { resized: info.resized, size }, log, 'controller');
-    out(JSON.stringify({ theseus: 'hook', event, ran: r.ran, failed: r.failed, handled: r.handled }));
+    out(JSON.stringify({ theseus: 'hook', event, ran: r.ran, failed: r.failed, timedOut: r.runs.filter((x) => x.timedOut).length, handled: r.handled }));
   } else if (event === 'abort') {
     const r = await hookAbort(paths, policy, log);
     out(JSON.stringify({ theseus: 'hook', event, ran: r.ran, failed: r.failed }));

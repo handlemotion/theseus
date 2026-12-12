@@ -211,9 +211,15 @@ The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The
 
 ## What has been tested
 
-The decision logic runs against six traces recorded from the kernel on a boat sandbox on 2026-12-12 (`scripts/record-traces.sh`): two real OOM kills, a plateau, build-like bursts, an idle machine, and a container hitting its own limit. The parsers, the size ladder, the budget and the start-limit rules have unit tests.
+The decision logic runs against six traces recorded from the kernel on a boat sandbox on 2026-12-12 (`scripts/record-traces.sh`): two real OOM kills, a plateau, build-like bursts, an idle machine, and a container hitting its own limit.
 
-Nothing has run against the real boat API yet. I had no boat API key: the sandbox I worked in has none, and the vault had none. So the stop, the resume on another size, the timings and the fallback paths are written from boat's documentation and are unverified against the real service.
+The controller runs against a fake boat API (`test/fake-boat.ts`), an HTTP server written from boat's documentation. Those tests cover the normal grow and shrink, a plan without `large`, a size refused at resume time, a disk too big to shrink, start limits before and during a resize, a stop that boat cannot complete, a stop that never finishes, a controller that dies with the sandbox stopped, dry run, the daily budget, the cooldown, and that the API key never shows up in events, stored state or error messages.
+
+The agent's tests run hook scripts, pause and resume a real process group, start and restart jobs, and replay the traces through the whole agent with a stand-in controller.
+
+`npm run demo` puts it all together on one machine with everything real except boat: a cgroup limited to 1 GB, a job that needs 1.5 GB, the agent, signed requests to the controller, and hook scripts. On 2026-12-12 the agent asked to grow 14 seconds in, paused the job at 17 seconds with 1.2% of RAM left, the kernel killed nothing, and the resume hook started the job again on the doubled limit, where it finished.
+
+Nothing has run against the real boat API yet. I had no boat API key: the sandbox I worked in has none, and the vault had none. So the real stop, the resume on another size, how long they take, and the exact error bodies are taken from boat's documentation and are unverified. The fake cannot prove that boat behaves the way its docs say.
 
 ## Development
 

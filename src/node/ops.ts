@@ -65,7 +65,7 @@ export function writeFrozen(paths: Paths, groups: FrozenGroup[]): void {
 export function thawAll(paths: Paths, log: (line: string) => void): number {
   const groups = readFrozen(paths);
   for (const g of groups) {
-    const ok = thawGroup(g.pgid);
+    const ok = thawGroup(g.pgid, g.pidsOnly ? g.pids : null);
     log((ok ? 'resumed' : 'could not resume') + ' process group ' + g.pgid + ' (' + g.comms.join(', ') + ')');
   }
   writeFrozen(paths, []);

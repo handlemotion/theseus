@@ -258,11 +258,11 @@ export class Agent {
       return;
     }
     const leader = describeLeader(group.pgid);
-    if (!freezeGroup(group.pgid)) {
+    if (!freezeGroup(group.pgid, cg ? group.pids : null)) {
       this.log('could not pause process group ' + group.pgid);
       return;
     }
-    writeFrozen(this.paths, [{ ...group, at: this.now(), ...leader }]);
+    writeFrozen(this.paths, [{ ...group, at: this.now(), pidsOnly: !!cg, ...leader }]);
     this.log(
       'paused process group ' + group.pgid + ' (' + group.comms.join(', ') + ', ' + Math.round(group.rssKb / 1024) + ' MB) with ' +
         decision.view.availablePct + '% of RAM left; it runs again in at most ' + this.policy.freeze.maxSec + ' s',

@@ -39,7 +39,8 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "check": "npm run lint && npm run typecheck && npm test",
     "prepare": "node scripts/build.mjs",
-    "lint": "biome lint ."
+    "lint": "biome lint .",
+    "demo": "node scripts/build.mjs && sudo env \"PATH=$PATH\" node scripts/demo.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
