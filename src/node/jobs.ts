@@ -226,7 +226,7 @@ export function listJobs(paths: Paths): Job[] {
     const job = readJson<Job>(join(jobsDir(paths), name));
     if (job && isStringArray(job.argv) && JOB_ID.test(job.id)) out.push(job);
   }
-  return out.sort((a, b) => a.createdAt - b.createdAt);
+  return out.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
 export function pidAlive(pid: number | null): boolean {

@@ -8,10 +8,11 @@ It has two halves. An agent inside the sandbox watches memory and asks for a res
 
 ## Two-minute setup
 
-You need Node 20 or later and a boat API key. The key is read from `BOAT_API_KEY` and nowhere else; theseus never writes or logs it.
+You need Node 20 or later and a boat API key. theseus is not on npm yet, so it is built from this repository. The key is read from `BOAT_API_KEY` and nowhere else; theseus never writes or logs it.
 
 ```bash
-npm install -g github:handlemotion/theseus
+git clone https://github.com/handlemotion/theseus && cd theseus
+npm install && npm run build && npm install -g .
 export BOAT_API_KEY=boat_...             # boat api-key create theseus --preset ci
 
 theseus install bx_abc12345 --dry-run    # put the agent in the sandbox
@@ -54,7 +55,7 @@ theseus hold 45                          # no shrinking for 45 minutes
 
 Each step is saved before it starts. If the controller dies halfway, the next `theseus watch` or `theseus serve` picks the resize up where it stopped.
 
-On boat's own numbers a stop takes some seconds and a resume is ready "in a few seconds, whatever the size of the disk". I could not measure this; see [What has been tested](#what-has-been-tested).
+How long that takes on real boat I do not know. boat's docs say a resume is ready "in a few seconds, whatever the size of the disk" and give no number for a stop. I could not measure either; see [What has been tested](#what-has-been-tested).
 
 ## What survives a resize
 
@@ -108,13 +109,13 @@ I added the second rule after recording real traces. On a machine with fast swap
 
 It asks to shrink when all of this has held for 15 minutes without a break: memory in use (swap included) fits in 60% of the smaller size, memory PSI is near zero, busy CPU fits in 60% of the smaller size's vCPUs, and nothing holds the size (`theseus hold`, a running `theseus run` job, or your `canShrink` function).
 
-Three things keep it from flapping. The grow and shrink thresholds are far apart (grow near 90% of 4 GB, shrink only under 2.3 GB). There is a cooldown of 5 minutes between resizes, which only an urgent grow may skip. And every sandbox has a budget of 12 resizes per 24 hours.
+Three things keep it from flapping. The grow and shrink thresholds are far apart (grow near 90% of 4 GB, shrink only under 2.3 GB). There is a cooldown of 5 minutes between resizes, which only a second grow or an urgent grow may skip. And every sandbox has a budget of 12 resizes per 24 hours.
 
 CPU pressure does not grow the machine unless you turn `grow.cpu.enabled` on. A resize ends the job that causes the pressure, and a CPU-bound job would have finished by itself.
 
 ### Pausing before the kill
 
-With `freeze.enabled`, the agent pauses (SIGSTOP) the process group that holds the most memory when the kill looks seconds away, then asks for an urgent grow. I want to be exact about what this buys, because it is less than it sounds:
+With `freeze.enabled`, the agent pauses (SIGSTOP) the process group that holds the most memory when the kill looks seconds away, then asks for an urgent grow. This buys less than it sounds like:
 
 - The paused process does not continue on the bigger machine. boat does not carry memory across a size change, so there is no SIGCONT after the resize. The process ends with the old machine like everything else.
 - What the pause does is stop the allocation. The kernel then does not get to pick a victim (which might be your editor session or the agent harness instead of the test runner), and the sandbox stays responsive enough for checkpoint hooks to run.
