@@ -30,7 +30,22 @@ export class BoatError extends Error {
   }
 }
 
+/**
+ * Seen on the real API on 2026-12-12: a create goes provisioned, then idle; a stop goes archiving,
+ * then archived; a resume onto another machine goes provisioned, cloning, then idle or ready.
+ */
 export type SandboxState = 'init' | 'provisioning' | 'provisioned' | 'cloning' | 'ready' | 'idle' | 'running' | 'archiving' | 'archived' | 'error' | 'cancelled';
+
+export interface ResumeResult {
+  sandbox: Sandbox | null;
+  /**
+   * boat gave the sandbox the machine it was on, with its processes still running. That is what
+   * a resume with no new size does when it comes soon after the stop (boat answers 200 with
+   * status "running" instead of 202 "resuming"), and it does not count as a start. A resume
+   * onto another size is always a new machine.
+   */
+  sameMachine: boolean;
+}
 
 export interface StopOperation {
   id: string;
@@ -91,7 +106,7 @@ export interface MetricsResponse {
 export interface BoatApi {
   getSandbox(sandboxId: string): Promise<Sandbox>;
   stop(sandboxId: string, opts?: { exact?: boolean }): Promise<{ operation: StopOperation | null }>;
-  resume(sandboxId: string, opts?: { type?: Size; ttlSeconds?: number | null }): Promise<Sandbox | null>;
+  resume(sandboxId: string, opts?: { type?: Size; ttlSeconds?: number | null }): Promise<ResumeResult>;
   limits(): Promise<unknown>;
   exec(sandboxId: string, req: CommandRequest): Promise<CommandResult>;
   execDetached(sandboxId: string, req: CommandRequest): Promise<{ processId: number }>;
@@ -104,6 +119,8 @@ export interface BoatClientOptions {
   apiKey: string;
   /** Default https://boat.dev/api/v1 */
   baseUrl?: string;
+  /** An organization wallet (id or name). Sent as X-Boat-Org, like the CLI's --org. */
+  org?: string;
   fetch?: typeof fetch;
   /** Per-request timeout in milliseconds. Default 30 s; exec calls add their own command timeout. */
   timeoutMs?: number;
@@ -137,6 +154,7 @@ export function createBoatClient(options: BoatClientOptions): BoatApi {
           authorization: 'Bearer ' + apiKey,
           accept: 'application/json',
           'user-agent': 'theseus',
+          ...(options.org ? { 'x-boat-org': options.org } : {}),
           ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -187,8 +205,8 @@ export function createBoatClient(options: BoatClientOptions): BoatApi {
       const body: Record<string, unknown> = {};
       if (opts?.type) body['type'] = opts.type;
       if (opts && 'ttlSeconds' in opts && opts.ttlSeconds !== undefined) body['ttlSeconds'] = opts.ttlSeconds;
-      const r = await call<{ sandbox?: Sandbox | null }>('POST', '/sandboxes/' + id(sandboxId) + '/resume', body);
-      return r.sandbox ?? null;
+      const r = await call<{ sandbox?: Sandbox | null; status?: string }>('POST', '/sandboxes/' + id(sandboxId) + '/resume', body);
+      return { sandbox: r.sandbox ?? null, sameMachine: r.status === 'running' };
     },
     limits() {
       return call<unknown>('GET', '/limits');

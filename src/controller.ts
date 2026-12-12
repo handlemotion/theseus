@@ -34,6 +34,8 @@ export interface ResizeOp {
   wasStopped?: boolean;
   /** The new size was refused; the sandbox is being resumed on the size it had. */
   fellBack?: boolean;
+  /** boat handed back the machine the sandbox was on: its processes were paused for the stop, not ended. */
+  sameMachine?: boolean;
   resumeAttempts: number;
   firstResumeAt?: number;
   /** The sandbox is stopped and theseus has not managed to bring it back yet. Somebody should look. */
@@ -73,8 +75,12 @@ export interface ControllerHooks {
    * to cancel; a veto is ignored when the resize is urgent, because the machine is going down anyway.
    */
   beforeStop?(ctx: HookContext): unknown;
-  /** Runs when the sandbox is ready again. `resized` is false when it came back on its old size. */
-  afterResume?(ctx: HookContext & { resized: boolean }): unknown;
+  /**
+   * Runs when the sandbox is ready again. `resized` is false when it came back on its old size.
+   * `sameMachine` is true when boat handed the old machine back: every process is still there,
+   * so there is nothing to start again, only what beforeStop did to undo.
+   */
+  afterResume?(ctx: HookContext & { resized: boolean; sameMachine: boolean }): unknown;
   /** Runs when a resize is cancelled while the sandbox still runs. Undo what beforeStop did. */
   onAbort?(ctx: HookContext & { why: string }): unknown;
   /** Return false to refuse a shrink, for example while a task is running. */
@@ -166,6 +172,8 @@ export class ResizeRefused extends Error {
 }
 
 const READY = ['ready', 'idle', 'running'];
+/** The API reports a stopped sandbox as "archived"; the CLI and the docs also say "stopped". */
+const STOPPED = ['archived', 'stopped'];
 const NO_AGENT = '__theseus_not_installed__';
 const ACTIVE_KEY = 'active';
 
@@ -406,7 +414,7 @@ export class Controller {
     const sandbox = await this.boat.getSandbox(sandboxId);
     const current = this.sizeOf(sandbox);
     if (!current) return refuse({ reason: 'not_running', message: 'boat did not report the size of the sandbox' });
-    const wasStopped = sandbox.state === 'archived';
+    const wasStopped = STOPPED.includes(sandbox.state);
     if (!wasStopped && !READY.includes(sandbox.state)) {
       return refuse({ reason: 'not_running', message: 'the sandbox is ' + sandbox.state, retryAfterSec: 30, from: current });
     }
@@ -517,7 +525,7 @@ export class Controller {
           if (err instanceof BoatError && err.retryable) return { op, waitMs: 3000 };
           throw err;
         }
-        if (sandbox.state === 'archived') {
+        if (STOPPED.includes(sandbox.state)) {
           op.stoppedAt = this.now();
           op.timings.stopMs = op.stoppedAt - (op.stopRequestedAt ?? op.phaseSince);
           return this.to(rec, op, 'resume', 0);
@@ -541,8 +549,9 @@ export class Controller {
         op.firstResumeAt ??= this.now();
         op.resumeAttempts += 1;
         try {
-          await this.boat.resume(sandboxId, op.fellBack ? {} : { type: op.to });
-          return this.to(rec, op, 'wait_ready', 1000);
+          const r = await this.boat.resume(sandboxId, op.fellBack ? {} : { type: op.to });
+          op.sameMachine = (op.fellBack && r.sameMachine) || undefined;
+          return this.to(rec, op, 'wait_ready', op.sameMachine ? 0 : 1000);
         } catch (err) {
           if (!(err instanceof BoatError)) throw err;
           return this.resumeFailed(rec, op, err, policy);
@@ -581,9 +590,10 @@ export class Controller {
 
       case 'after': {
         const resized = !op.fellBack;
+        const sameMachine = !resized && !!op.sameMachine;
         await this.boxHook(op, 'resume', policy);
         try {
-          await this.opts.hooks?.afterResume?.({ ...ctx, to: op.to, resized });
+          await this.opts.hooks?.afterResume?.({ ...ctx, to: op.to, resized, sameMachine });
         } catch (err) {
           op.notes.push('afterResume hook failed: ' + errText(err));
         }
@@ -593,8 +603,9 @@ export class Controller {
         op.stranded = undefined;
         op.phase = 'done';
         op.phaseSince = done;
-        // A resize that fell back still used a boat start, so it counts against the daily budget.
-        // A stop that was cancelled took the same machine back, which boat does not count.
+        // A resize that fell back counts against the daily budget, so a sandbox cannot be stopped
+        // again and again for a size it will not get. (boat itself only counts a start when the
+        // resume was onto another machine.)
         const usedStart = !!op.wasStopped || !!op.stoppedAt;
         if (usedStart) {
           rec.history.push({ at: done, from: op.from, to: resized ? op.to : op.from, direction: op.direction, reason: op.reason, ok: resized, ms: op.timings.totalMs, note: op.error });
@@ -631,7 +642,10 @@ export class Controller {
       const sandbox = await this.boat.getSandbox(sandboxId);
       const got = this.sizeOf(sandbox);
       op.fellBack = got !== op.to;
-      if (op.fellBack) op.error = 'the sandbox was running again before theseus could resume it on ' + op.to;
+      if (op.fellBack) {
+        op.error = 'the sandbox was running again before theseus could resume it on ' + op.to;
+        op.sameMachine = true;
+      }
       return this.to(rec, op, 'wait_ready', 0);
     }
     const sizeRefused = ['machine_class_plan_required', 'trial_machine_class_not_allowed', 'type_too_small', 'plan_required'].includes(err.code);
@@ -728,7 +742,7 @@ export class Controller {
   private async boxHook(op: ResizeOp, event: 'checkpoint' | 'resume' | 'abort', policy: Policy): Promise<{ veto: boolean }> {
     if (this.opts.inBoxHooks === false || op.wasStopped) return { veto: false };
     const cmd = this.opts.inBoxCommand ?? 'theseus';
-    const payload = JSON.stringify({ opId: op.id, direction: op.direction, from: op.from, to: op.fellBack ? op.from : op.to, reason: op.reason, urgent: op.urgent, resized: !op.fellBack });
+    const payload = JSON.stringify({ opId: op.id, direction: op.direction, from: op.from, to: op.fellBack ? op.from : op.to, reason: op.reason, urgent: op.urgent, resized: !op.fellBack, sameMachine: !!op.fellBack && !!op.sameMachine });
     try {
       const r = await this.boat.exec(op.sandboxId, {
         command: 'if command -v ' + cmd + ' >/dev/null 2>&1; then ' + cmd + ' hook ' + event + '; else echo ' + NO_AGENT + '; fi',

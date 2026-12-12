@@ -407,6 +407,8 @@ function cmdStatusLocal(flags: Flags): void {
   if (v && s.sample) {
     out('memory     ' + Math.round(v.usedKb / 1024) + ' MB in use, ' + v.availablePct + '% available, swap ' + v.swapUsedPct + '% used');
     out('pressure   memory some=' + v.memSome10 + ' full=' + v.memFull10 + ' (avg10)   cpu some=' + v.cpuSome60 + ' (avg60)' + (v.cpuBusyPct === null ? '' : ', ' + v.cpuBusyPct + '% busy'));
+    const l = s.sample.limit;
+    if (l) out('limit      ' + l.cgroup + ' may use ' + Math.round(l.maxKb / 1024) + ' MB' + (l.swap ? '' : ' and no swap') + '; ' + Math.round(l.usedKb / 1024) + ' MB in use there');
     out('oom kills  ' + s.sample.oomKills + ' since boot');
     if (v.growForSec > 0) out('grow       conditions met for ' + v.growForSec + ' s');
     if (v.fitsSmaller !== null) out('shrink     ' + (v.fitsSmaller ? 'would fit the smaller size; idle for ' + Math.round(v.idleForSec / 60) + ' min' : 'does not fit the smaller size'));

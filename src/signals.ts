@@ -31,6 +31,19 @@ export interface Sample {
   /** Busy CPU since the previous sample, percent of all vCPUs. Null on the first sample. */
   cpuBusyPct: number | null;
   vcpus: number;
+  /** Set when a cgroup limit, not the machine, is what the workload runs into (see applyCgroupLimit). */
+  limit?: LimitInfo;
+}
+
+/** The memory limit of the cgroup the workload runs in. On boat that is user.slice. */
+export interface LimitInfo {
+  /** The cgroup's name, for example user.slice. */
+  cgroup: string;
+  maxKb: number;
+  /** Memory charged to the cgroup that the kernel cannot simply drop. */
+  usedKb: number;
+  /** False when the cgroup may not swap (memory.swap.max is 0). */
+  swap: boolean;
 }
 
 export function parsePsi(text: string | null | undefined): Psi {
@@ -172,6 +185,57 @@ export function sampleFromCgroup(files: CgroupFiles, host: MemInfo, t: number, v
     oomKills: parseOomKills(files.memoryEvents),
     cpuBusyPct: null,
     vcpus,
+  };
+}
+
+/**
+ * Tighten a machine sample with the memory limit of the cgroup the workload runs in.
+ *
+ * boat puts everything a user runs (SSH sessions, commands from the API, their children) in
+ * user.slice with memory.max at about 87% of RAM and memory.swap.max at 0. Measured on real
+ * sandboxes on 2026-12-12: 3399 MB on a 4 GB machine. A process there is killed when the slice
+ * reaches that limit, while /proc/meminfo still shows 15% of RAM available and swap unused. So
+ * the machine's own numbers never get near the grow thresholds before the kill.
+ *
+ * The result keeps the machine's MemTotal (the size is read from it) and reports as available
+ * whichever is smaller: what the machine has left, or what the cgroup has left. A cgroup that may
+ * not swap has no swap to fall back on. A cgroup with no limit changes nothing.
+ */
+export function applyCgroupLimit(sample: Sample, files: CgroupFiles, name: string): Sample {
+  const kb = (bytes: number): number => Math.floor(bytes / 1024);
+  const maxBytes = Number(files.memoryMax.trim());
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return sample;
+  const maxKb = kb(maxBytes);
+  const currentKb = kb(Number(files.memoryCurrent.trim()) || 0);
+  // The kernel drops clean page cache before it kills. Cold cache goes first; count half of the
+  // cache in active use, which is about what MemAvailable does for the whole machine.
+  const reclaimableKb = kb(statField(files.memoryStat, 'inactive_file') + statField(files.memoryStat, 'active_file') / 2);
+  const usedKb = Math.max(0, currentKb - reclaimableKb);
+  const headroomKb = Math.max(0, maxKb - usedKb);
+  const swapMaxRaw = (files.memorySwapMax ?? 'max').trim();
+  let { swapTotalKb, swapFreeKb } = sample;
+  if (swapMaxRaw !== 'max') {
+    const swapMaxKb = kb(Number(swapMaxRaw) || 0);
+    const swapUsedKb = kb(Number((files.memorySwapCurrent ?? '0').trim()) || 0);
+    swapTotalKb = Math.min(swapTotalKb, swapMaxKb);
+    swapFreeKb = Math.min(swapFreeKb, Math.max(0, swapMaxKb - swapUsedKb));
+  }
+  const own = parsePsi(files.memoryPressure);
+  const mem: Psi = {
+    some10: Math.max(sample.mem.some10, own.some10),
+    some60: Math.max(sample.mem.some60, own.some60),
+    full10: Math.max(sample.mem.full10, own.full10),
+    full60: Math.max(sample.mem.full60, own.full60),
+    someTotalUs: Math.max(sample.mem.someTotalUs, own.someTotalUs),
+    fullTotalUs: Math.max(sample.mem.fullTotalUs, own.fullTotalUs),
+  };
+  return {
+    ...sample,
+    memAvailableKb: Math.min(sample.memAvailableKb, headroomKb),
+    swapTotalKb,
+    swapFreeKb,
+    mem,
+    limit: { cgroup: name, maxKb, usedKb, swap: swapTotalKb > 0 },
   };
 }
 

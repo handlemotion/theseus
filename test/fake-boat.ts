@@ -5,10 +5,17 @@ import { SIZE_SPECS, type Size } from '../src/sizes.ts';
 
 /**
  * A stand-in for the boat API, built from the public documentation (docs.boat.dev, read on
- * 2026-12-12). It is a real HTTP server, so the tests go through theseus's own client. It models
+ * 2026-12-12) and then corrected against the real API the same day (see README, "What has been
+ * tested"). It is a real HTTP server, so the tests go through theseus's own client. It models
  * the parts a resize touches: the sandbox states, the stop operation, the resume rules (plan,
- * disk size, start limits), commands and metrics. It is not boat, and passing against it does not
- * prove that boat behaves the same way.
+ * disk size, start limits, the warm hand-back), commands and metrics.
+ *
+ * Checked against real boat: the stop and resume answers and their status codes, a second stop
+ * while one runs (the same operation again), a stop of a stopped sandbox, a resume of a running
+ * one, `sandbox_running_stop_first` (409), `machine_class_plan_required` (403, with
+ * requiredPlanDollars) and the shape of GET /limits. Still from the docs alone: `type_too_small`,
+ * `rate_limited` with Retry-After, and a stop that fails to save the disk. Real boat reports a
+ * resume in progress as "provisioned" and then "cloning"; the fake says "provisioning" for both.
  */
 export interface FakeSandbox {
   id: string;
@@ -47,8 +54,14 @@ export class FakeBoat {
   readonly sandboxes = new Map<string, FakeSandbox>();
   readonly requests: RecordedRequest[] = [];
   readonly commands: (CommandRequest & { sandboxId: string; detached?: boolean })[] = [];
-  /** Sizes the account's plan includes. The default is the $20 plan. */
-  available: Size[] = ['small', 'default'];
+  /** Sizes the account's plan includes. The default is the $20 plan, which on real boat has large and not xlarge. */
+  available: Size[] = ['small', 'default', 'large'];
+  /**
+   * A resume with no new size, soon after the stop, gets the same machine back with its
+   * processes: boat answers 200 "running" at once and counts no start. Set false for a sandbox
+   * that stayed stopped long enough to lose its machine.
+   */
+  warmResume = true;
   starts = { minute: 12, hour: 60, day: 200 };
   startsUsed = 0;
   nextStartDollars: number | null = 0;
@@ -166,7 +179,7 @@ export class FakeBoat {
         machineTypes: (['small', 'default', 'large', 'xlarge'] as Size[]).map((type) => ({
           type,
           available: this.available.includes(type),
-          reason: this.available.includes(type) ? null : 'needs the $' + (type === 'xlarge' ? 250 : 100) + '/month plan or higher',
+          reason: this.available.includes(type) ? null : 'needs the $100/month plan or higher',
         })),
       });
     }
@@ -177,7 +190,7 @@ export class FakeBoat {
     const sub = m[2] ?? '';
     this.tick(s);
 
-    if (method === 'GET' && sub === '') return send(200, { ok: true, type: 'sandbox', sandbox: this.view(s) });
+    if (method === 'GET' && sub === '') return send(200, { ok: true, type: 'sandbox.info', sandbox: this.view(s) });
 
     if (method === 'POST' && sub === '/stop') {
       if (s.state === 'archived') return send(200, { ok: true, type: 'sandbox.stopping', id: s.id, status: 'archived', sandbox: this.view(s), operation: s.stop });
@@ -194,24 +207,28 @@ export class FakeBoat {
       const type = (body?.['type'] as Size | undefined) ?? null;
       if (s.state === 'provisioning') return error(409, 'sandbox_resuming', 'The sandbox is already resuming');
       if (s.state === 'ready' || s.state === 'idle' || s.state === 'running') {
-        if (type && type !== s.type) return error(409, 'sandbox_running_stop_first', 'Stop the sandbox, then resume with the change');
-        return send(202, { ok: true, type: 'sandbox.resuming', id: s.id, status: 'resuming', sandbox: this.view(s) });
+        if (type && type !== s.type) return error(409, 'sandbox_running_stop_first', 'Stop the sandbox before you change its size or environment.');
+        return send(200, { ok: true, type: 'sandbox.resuming', id: s.id, status: 'running', sandbox: this.view(s) });
       }
       if (s.state === 'archiving') {
         // A size change cannot take the machine back; a plain resume can, and it does not count as a start.
         if (type && type !== s.type) return error(409, 'sandbox_stopping', 'A stop holds the machine', { retryable: true }, { 'retry-after': '1' });
         s.state = 'ready';
         if (s.stop) s.stop = { ...s.stop, status: 'superseded', endedAt: new Date().toISOString() };
-        return send(202, { ok: true, type: 'sandbox.resuming', id: s.id, status: 'resuming', sandbox: this.view(s) });
+        return send(200, { ok: true, type: 'sandbox.resuming', id: s.id, status: 'running', sandbox: this.view(s) });
       }
       const target = type ?? s.type;
       if (!this.available.includes(target)) {
-        const dollars = target === 'xlarge' ? 250 : 100;
-        return error(403, 'machine_class_plan_required', 'Your plan does not include this size', { requiredPlanDollars: dollars });
+        return error(403, 'machine_class_plan_required', 'Your plan does not include ' + target + ' machines. It comes with the $100/month plan and higher.', { requiredPlanDollars: 100 });
       }
       if (s.dataGB > SIZE_SPECS[target].diskGB) return error(409, 'type_too_small', 'The sandbox holds more data than ' + target + ' can take');
       if (!this.canStart || this.starts.minute <= 0) {
         return error(429, 'rate_limited', 'A start limit is full', { window: 'minute', limit: 12, retryAfterSeconds: 1 }, { 'retry-after': '1' });
+      }
+      if (this.warmResume && target === s.type) {
+        s.state = 'ready';
+        this.onReady(s);
+        return send(200, { ok: true, type: 'sandbox.resuming', id: s.id, status: 'running', sandbox: this.view(s) });
       }
       this.startsUsed += 1;
       this.starts = { minute: this.starts.minute - 1, hour: this.starts.hour - 1, day: this.starts.day - 1 };

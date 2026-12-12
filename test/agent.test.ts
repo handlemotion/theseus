@@ -110,11 +110,18 @@ test('a hook that fails is counted, one that exits 75 is a veto, one that hangs 
   assert.deepEqual({ veto: resume.veto, failed: resume.failed }, { veto: false, failed: 1 });
 });
 
+/** Make the saved checkpoint look as if another machine took it, which is what a resize onto a new size leaves behind. */
+function onNewMachine(paths: Paths): void {
+  const file = join(paths.stateDir, 'pending-op.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), bootId: 'the-machine-before' }));
+}
+
 test('resume hooks run exactly once, whether the agent or the controller gets there first', async () => {
   const paths = sandbox();
   const out = join(paths.stateDir, 'resumed.txt');
   script(paths, 'resume', '10-carry-on', 'echo "$THESEUS_RESIZED $THESEUS_SIZE $THESEUS_TO" >> ' + out);
   await hookCheckpoint(paths, resolvePolicy(), OP, quiet);
+  onNewMachine(paths);
   const [a, b] = await Promise.all([
     hookResume(paths, resolvePolicy(), { size: 'default' }, quiet, 'boot'),
     hookResume(paths, resolvePolicy(), { resized: true }, quiet, 'controller'),
@@ -132,9 +139,28 @@ test('resume hooks are told when the sandbox came back on its old size', async (
   const out = join(paths.stateDir, 'resumed.txt');
   script(paths, 'resume', '10-carry-on', 'echo "$THESEUS_RESIZED $THESEUS_SIZE" >> ' + out);
   await hookCheckpoint(paths, resolvePolicy(), OP, quiet);
+  onNewMachine(paths);
   await hookResume(paths, resolvePolicy(), { resized: false, size: 'small' }, quiet, 'controller');
   assert.equal(readFileSync(out, 'utf8'), '0 small\n');
   assert.equal(readLastOp(paths)?.resized, false);
+});
+
+test('boat hands the same machine back: the checkpoint is undone and nothing is started again', async () => {
+  // Real boat does this when the new size is refused and the sandbox is resumed on its old one:
+  // the processes were never ended, so running resume.d would start a second copy of the work.
+  const paths = sandbox();
+  const resumed = join(paths.stateDir, 'resumed.txt');
+  const undone = join(paths.stateDir, 'undone.txt');
+  script(paths, 'resume', '10-carry-on', 'echo resumed >> ' + resumed);
+  script(paths, 'abort', '10-undo', 'echo undone >> ' + undone);
+  await hookCheckpoint(paths, resolvePolicy(), OP, quiet);
+  const r = await hookResume(paths, resolvePolicy(), { resized: false, size: 'small' }, quiet, 'controller');
+  assert.equal(r.handled, true);
+  assert.equal(existsSync(resumed), false, 'resume.d did not run');
+  assert.equal(readFileSync(undone, 'utf8'), 'undone\n');
+  assert.equal(readPending(paths), null);
+  assert.equal(readLastOp(paths)?.resized, false);
+  assert.equal(readLastOp(paths)?.sameMachine, true);
 });
 
 test('abort removes the pending resize and runs abort.d', async () => {

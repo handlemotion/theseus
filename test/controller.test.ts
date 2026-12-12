@@ -35,7 +35,7 @@ function controller(over: Partial<ControllerOptions> = {}): Controller {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10))),
     hooks: {
       beforeStop: (ctx) => void calls.push('beforeStop ' + ctx.from + '->' + ctx.to),
-      afterResume: (ctx) => void calls.push('afterResume ' + ctx.to + ' resized=' + ctx.resized),
+      afterResume: (ctx) => void calls.push('afterResume ' + ctx.to + ' resized=' + ctx.resized + (ctx.sameMachine ? ' same machine' : '')),
       onAbort: (ctx) => void calls.push('onAbort ' + ctx.why),
     },
     ...over,
@@ -94,6 +94,7 @@ test('shrink goes one size down', async () => {
 });
 
 test('large is skipped cleanly when the plan does not include it: nothing is stopped', async () => {
+  boat.available = ['small', 'default'];
   box().type = 'default';
   const c = controller({ policy: { maxSize: 'large' } });
   const { reply, op } = await c.grow(ID);
@@ -118,6 +119,7 @@ test('at the maximum size a grow is refused without touching the sandbox', async
 test('boat refuses the new size at resume time: the sandbox comes back on its old size', async () => {
   // The key cannot read /limits, so the plan check is blind and the refusal only shows at the resume.
   boat.limitsForbidden = true;
+  boat.available = ['small', 'default'];
   box().type = 'default';
   const c = controller({ policy: { maxSize: 'large' } });
   const { op } = await c.grow(ID);
@@ -127,11 +129,40 @@ test('boat refuses the new size at resume time: the sandbox comes back on its ol
   assert.equal(state(), 'ready', 'the sandbox is running, not left stopped');
   assert.equal(size(), 'default');
   assert.deepEqual(resumes(), [{ type: 'large' }, {}], 'second resume keeps the old size');
-  assert.deepEqual(calls.at(-1), 'afterResume large resized=false');
+  // Real boat hands the old machine back here (measured 2026-12-12): the processes are still running.
+  assert.deepEqual(calls.at(-1), 'afterResume large resized=false same machine');
+  assert.equal(op?.sameMachine, true);
   assert.ok(events.some((e) => e.type === 'fell_back'));
   const status = await c.status(ID);
   assert.equal(status.history.at(-1)?.ok, false);
-  assert.equal(status.resizesLast24h, 1, 'the failed attempt used a start and counts against the budget');
+  assert.equal(status.resizesLast24h, 1, 'the failed attempt counts against the budget');
+});
+
+test('a fall-back onto a new machine is reported as one: the work there has to be started again', async () => {
+  boat.limitsForbidden = true;
+  boat.available = ['small', 'default'];
+  boat.warmResume = false;
+  box().type = 'default';
+  const { op } = await controller({ policy: { maxSize: 'large' } }).grow(ID);
+  assert.equal(op?.outcome, 'fell_back');
+  assert.equal(op?.sameMachine, undefined);
+  assert.deepEqual(calls.at(-1), 'afterResume large resized=false');
+});
+
+test('an organization wallet is sent with every call', async () => {
+  const seen: (string | null)[] = [];
+  const client = createBoatClient({
+    apiKey: boat.apiKey,
+    baseUrl: boat.url,
+    org: 'acme',
+    fetch: (url, init) => {
+      seen.push(new Headers(init?.headers).get('x-boat-org'));
+      return fetch(url, init);
+    },
+  });
+  await client.getSandbox(ID);
+  await client.limits();
+  assert.deepEqual(seen, ['acme', 'acme']);
 });
 
 test('shrink onto a disk that is too small falls back to the old size', async () => {
