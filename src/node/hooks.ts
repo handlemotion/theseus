@@ -89,12 +89,21 @@ export async function runHooks(hooksDir: string, event: HookEvent, env: Record<s
         env: { ...process.env, ...(home ? { HOME: home } : {}), ...env, THESEUS_EVENT: event },
         ...(asUser ? { uid: st.uid, gid: st.gid } : {}),
         ...(home ? { cwd: home } : {}),
+        // Its own process group, so a hook that hangs can be killed together with what it started.
+        detached: true,
       });
+      const killGroup = (signal: NodeJS.Signals): void => {
+        try {
+          if (child.pid) process.kill(-child.pid, signal);
+        } catch {
+          // Already gone.
+        }
+      };
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGTERM');
-        setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+        killGroup('SIGTERM');
+        setTimeout(() => killGroup('SIGKILL'), 2000).unref();
       }, Math.min(options.hookSec * 1000, left));
       const tail = (chunk: Buffer): void => {
         for (const line of chunk.toString('utf8').split('\n')) {
@@ -108,8 +117,12 @@ export async function runHooks(hooksDir: string, event: HookEvent, env: Record<s
         options.log?.('hook ' + event + '/' + name + ' did not start: ' + err.message);
         resolve({ name, code: null, ms: Date.now() - started, timedOut: false });
       });
-      child.on('close', (code) => {
+      // "exit", not "close": a hook may leave a server running in the background that keeps the
+      // output pipe open, and the runner must not wait for that server to end.
+      child.on('exit', (code) => {
         clearTimeout(timer);
+        (child.stdout as unknown as { unref?: () => void }).unref?.();
+        (child.stderr as unknown as { unref?: () => void }).unref?.();
         resolve({ name, code, ms: Date.now() - started, timedOut });
       });
     });
