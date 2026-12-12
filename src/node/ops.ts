@@ -28,6 +28,8 @@ export interface PendingOp extends OpInfo {
 export interface LastOp extends PendingOp {
   resumedAt: number;
   trigger: 'controller' | 'boot';
+  /** The resize did not happen and this is still the machine that took the checkpoint. */
+  sameMachine?: boolean;
 }
 
 /** Changes at every boot, so it tells a new machine from a restarted agent. */
@@ -119,6 +121,19 @@ export async function hookResume(
   const op = readJson<PendingOp>(claimed);
   rmSync(claimed, { force: true });
   if (!op) return { ran: 0, failed: 0, veto: false, runs: [], handled: false, op: null };
+  if (op.bootId === bootId()) {
+    // boat handed this same machine back (the bigger size was refused, or the stop was called
+    // off). Nothing was lost, so nothing is started again: let paused processes run and undo
+    // what the checkpoint hooks did.
+    thawAll(paths, log);
+    const undone = await runHooks(paths.hooksDir, 'abort', hookEnv(op, { THESEUS_STATE_DIR: paths.stateDir }), {
+      hookSec: policy.timeouts.hookSec,
+      totalSec: policy.timeouts.checkpointSec,
+      log,
+    });
+    writeJsonAtomic(lastFile(paths), { ...op, resized: false, sameMachine: true, resumedAt: Date.now(), trigger } satisfies LastOp);
+    return { ...undone, handled: true, op };
+  }
   const resized = info?.resized ?? (info?.size ? info.size === op.to : true);
   const result = await runHooks(
     paths.hooksDir,

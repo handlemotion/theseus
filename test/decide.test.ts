@@ -92,6 +92,31 @@ test('a container that hits its own memory limit does not grow the machine', () 
   assert.ok(r.notes.some((n) => n.includes('container hit its own limit')), r.notes.join(' | '));
 });
 
+// --- recorded on a real boat sandbox (small, 2 vCPU / 4 GB) on 2026-12-12 ---------------------
+// A process in user.slice takes 40 MB more every second. boat limits that slice to 3399 MB with
+// no swap, so the kernel kills the process there while the machine still has 15% of its RAM.
+
+test('boat-small-ramp, machine numbers only: nothing looks wrong until the kill', () => {
+  const r = replay(loadTrace('boat-small-ramp.machine'), { maxSize: 'default' }, { current: 'small', canGrow: true });
+  const kill = r.first('oom_kill');
+  const grow = r.first('grow');
+  assert.ok(kill, 'the kernel killed the process');
+  assert.ok(grow && grow.sec >= (kill?.sec ?? 0), 'the first request came with the kill, at ' + grow?.sec + ' s');
+  assert.equal(grow?.action?.kind === 'grow' && grow.action.reason, 'oom_kill');
+});
+
+test('boat-small-ramp with the user.slice limit counted: the request goes out before the kill', () => {
+  const samples = loadTrace('boat-small-ramp');
+  assert.ok(samples.every((s) => s.limit?.cgroup === 'user.slice' && s.swapTotalKb === 0));
+  const r = replay(samples, { maxSize: 'default' }, { current: 'small', canGrow: true });
+  const grow = r.first('grow');
+  assert.ok(grow?.action?.kind === 'grow' && grow.action.reason === 'low_memory' && grow.action.urgent, JSON.stringify(grow));
+  // The controller acted on that request: the sandbox was stopped and moved before anything died.
+  assert.equal(r.count('oom_kill'), 0);
+  const last = samples.at(-1) as (typeof samples)[number];
+  assert.ok(last.memAvailableKb > 0, 'memory was not gone yet when the recording stopped with the machine');
+});
+
 test('idle-machine: an idle default-size sandbox is left alone until it has been idle long enough', () => {
   const samples = loadTrace('idle-machine');
   assert.deepEqual(replay(samples, {}, { current: 'default', smaller: 'small' }).events, []);

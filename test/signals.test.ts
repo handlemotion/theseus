@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpuBusyPct, parseCpuStat, parseMeminfo, parseOomKills, parsePsi, parseTrace, sampleFromCgroup, sampleFromProc } from '../src/signals.ts';
+import { applyCgroupLimit, cpuBusyPct, parseCpuStat, parseMeminfo, parseOomKills, parsePsi, parseTrace, sampleFromCgroup, sampleFromProc, type CgroupFiles } from '../src/signals.ts';
 import { sizeFromMemTotalKb } from '../src/sizes.ts';
 
 // Copied from a boat "default" sandbox (4 vCPU / 8 GB), kernel 7.0, on 2026-12-12.
@@ -80,6 +80,51 @@ test('sampleFromCgroup maps a cgroup onto the same shape', () => {
   const unlimited = sampleFromCgroup({ memoryCurrent: '1024', memoryMax: 'max', memoryStat: null, memorySwapCurrent: null, memorySwapMax: 'max', memoryEvents: null, memoryPressure: null, cpuPressure: null }, parseMeminfo(MEMINFO), 5, 4);
   assert.equal(unlimited.memTotalKb, 8127440);
   assert.equal(unlimited.swapTotalKb, 2097148);
+});
+
+// user.slice on a real boat "small" sandbox (2 vCPU / 4 GB), read on 2026-12-12: the limit is
+// 3399 MB and the slice may not swap. A process there dies at that limit, with /proc/meminfo
+// still showing about 15% of RAM available and the 2 GB swap file unused.
+const SMALL_MEMINFO = ['MemTotal:        4005520 kB', 'MemAvailable:     650000 kB', 'SwapTotal:       2097148 kB', 'SwapFree:        1848124 kB'].join('\n');
+const userSlice = (currentMB: number, stat = ''): CgroupFiles => ({
+  memoryCurrent: String(currentMB * 1024 * 1024),
+  memoryMax: '3564109824',
+  memoryStat: stat,
+  memorySwapCurrent: '0',
+  memorySwapMax: '0',
+  memoryEvents: 'oom 0\noom_kill 0\n',
+  memoryPressure: 'some avg10=31.00 avg60=4.00 avg300=1.00 total=900\nfull avg10=12.00 avg60=2.00 avg300=0.50 total=800\n',
+  cpuPressure: null,
+});
+
+test('applyCgroupLimit: the limit boat puts on user.slice is what counts, not the machine', () => {
+  const machine = sampleFromProc({ meminfo: SMALL_MEMINFO, memPressure: PSI_MEM, cpuPressure: PSI_CPU, vmstat: 'oom_kill 0\n', stat: null }, 1000, 2, null).sample;
+  assert.equal(Math.round((100 * machine.memAvailableKb) / machine.memTotalKb), 16, 'the machine alone looks fine');
+  const s = applyCgroupLimit(machine, userSlice(3350), 'user.slice');
+  assert.equal(s.memTotalKb, 4005520, 'MemTotal stays the machine, so the size is still read from it');
+  assert.equal(s.memAvailableKb, 3564109824 / 1024 - 3350 * 1024, '49 MB before the kill');
+  assert.equal(s.swapTotalKb, 0, 'the slice may not swap, so the swap file is no reserve');
+  assert.equal(s.swapFreeKb, 0);
+  assert.equal(s.mem.some10, 31, 'the pressure inside the slice shows, the machine-wide number hides it');
+  assert.equal(s.mem.full10, 12);
+  assert.deepEqual(s.limit, { cgroup: 'user.slice', maxKb: 3480576, usedKb: 3350 * 1024, swap: false });
+});
+
+test('applyCgroupLimit: page cache the kernel can drop is not counted as used', () => {
+  const machine = sampleFromProc({ meminfo: SMALL_MEMINFO.replace('650000', '2500000'), memPressure: null, cpuPressure: null, vmstat: null, stat: null }, 1000, 2, null).sample;
+  const stat = 'anon ' + 1000 * 1024 * 1024 + '\ninactive_file ' + 1200 * 1024 * 1024 + '\nactive_file ' + 400 * 1024 * 1024 + '\n';
+  const s = applyCgroupLimit(machine, userSlice(2700, stat), 'user.slice');
+  // 2700 MB charged, of which 1200 MB cold cache and half of 400 MB warm cache can go.
+  assert.equal(s.limit?.usedKb, (2700 - 1200 - 200) * 1024);
+  assert.equal(s.memAvailableKb, 3480576 - 1300 * 1024);
+});
+
+test('applyCgroupLimit: a group with no limit, as on an ordinary machine, changes nothing', () => {
+  const machine = sampleFromProc({ meminfo: MEMINFO, memPressure: PSI_MEM, cpuPressure: PSI_CPU, vmstat: null, stat: null }, 1000, 4, null).sample;
+  assert.deepEqual(applyCgroupLimit(machine, { ...userSlice(500), memoryMax: 'max\n' }, 'user.slice'), machine);
+  // The machine is the tighter of the two: its number stands.
+  const roomy = applyCgroupLimit({ ...machine, memAvailableKb: 100_000 }, userSlice(500), 'user.slice');
+  assert.equal(roomy.memAvailableKb, 100_000);
 });
 
 test('sizeFromMemTotalKb recognises the four boat sizes and nothing else', () => {

@@ -31,7 +31,12 @@ export interface AgentConfig {
   policy?: PolicyInput;
   /** Seconds between samples. Default 2. The agent samples faster by itself when memory is tight. */
   sampleSec?: number;
-  source?: { cgroup?: string };
+  /**
+   * `cgroup`: watch one cgroup instead of the machine. `limitCgroup`: the cgroup whose memory
+   * limit caps the workload (default user.slice, where boat puts everything a user runs; false
+   * turns it off).
+   */
+  source?: { cgroup?: string; limitCgroup?: string | false };
 }
 
 export function loadConfig(paths: Paths): AgentConfig {
@@ -107,7 +112,7 @@ export class Agent {
     this.log = (line) => out(redact(line));
     this.now = options.now ?? (() => Date.now());
     this.doFetch = options.fetch ?? globalThis.fetch;
-    this.sampler = options.sampler ?? new Sampler({ cgroup: this.config.source?.cgroup });
+    this.sampler = options.sampler ?? new Sampler({ cgroup: this.config.source?.cgroup, limitCgroup: this.config.source?.limitCgroup });
     this.fixedSize = options.size;
   }
 
@@ -135,8 +140,15 @@ export class Agent {
     const last = readLastOp(this.paths);
     if (last && last.resized !== false) noteResize(this.engine, last.resumedAt, last.direction);
     this.recoverJobs();
+    let limit = '';
+    try {
+      const l = this.sampler.read(this.now()).limit;
+      if (l) limit = ' and the ' + l.cgroup + ' limit of ' + Math.round(l.maxKb / 1024) + ' MB' + (l.swap ? '' : ', no swap');
+    } catch {
+      // The first tick reports a sampler that cannot read.
+    }
     this.log(
-      'theseus agent ' + VERSION + ' watching ' + (this.config.source?.cgroup ?? 'the machine') +
+      'theseus agent ' + VERSION + ' watching ' + (this.config.source?.cgroup ?? 'the machine') + limit +
         ' (min ' + this.policy.minSize + ', max ' + this.policy.maxSize + (this.policy.dryRun ? ', dry run' : '') + ')',
     );
   }

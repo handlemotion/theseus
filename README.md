@@ -55,7 +55,7 @@ theseus hold 45                          # no shrinking for 45 minutes
 
 Each step is saved before it starts. If the controller dies halfway, the next `theseus watch` or `theseus serve` picks the resize up where it stopped.
 
-How long that takes on real boat I do not know. boat's docs say a resume is ready "in a few seconds, whatever the size of the disk" and give no number for a stop. I could not measure either; see [What has been tested](#what-has-been-tested).
+On real boat a resize takes 8 to 16 seconds. Measured on 2026-12-12 on a sandbox with 22 GB on its disk, eight resizes between `small`, `default` and `large`: the stop took 3 to 12 seconds (the disk is saved in that time), the resume onto the new size 3 to 4 seconds, and the first command ran on the new machine within 100 ms of boat reporting it ready. See [What has been tested](#what-has-been-tested).
 
 ## What survives a resize
 
@@ -64,13 +64,15 @@ A resize is a reboot onto a different machine. boat's docs say so plainly, and t
 | | After a resize |
 | - | - |
 | Files in `/home/user`, folders you made at `/`, your changes in `/etc`, `/usr`, `/opt`, `/var`, `/root`, `/srv` | Kept |
-| Installed packages, enabled systemd services, Docker containers and named volumes | Kept. Services and containers that ran start again |
+| Installed packages, enabled systemd services, Docker containers and named volumes | Kept. Enabled services start again, one-shot units included |
 | Running processes, memory, open terminals, SSH sessions | Gone |
 | `/tmp`, `/var/tmp`, `~/.cache`, the journal, the Docker build cache | Gone |
 | IP address and hostname | New. Public URLs from `boat host` stay the same |
 | The auto-stop clock | Starts again from the resume, with the same TTL |
 
 So a process comes back only if something starts it: a systemd service, a hook in `resume.d`, or `theseus run`, which records the command and starts it again from the beginning on the new machine. Nothing carries a process's memory across. A test run that was 80% done starts over.
+
+There is one exception, and it matters when a resize falls back. A resume that asks for no new size (or for the size the sandbox already had) gets the machine it was on, with every process still running, as if it had been paused for the stop. boat did this every time I tried, also two minutes after the stop, and did not count it as a start. So when the bigger size is refused and theseus resumes on the old one, nothing was lost and nothing must be started twice: theseus runs `abort.d` instead of `resume.d`, and the `afterResume` hook gets `sameMachine: true`.
 
 One boat detail matters for databases. A normal stop saves files whose size or time changed, and a database that writes through `mmap` can come back corrupt. Set `exactStop` to `true` if the sandbox runs SQLite or similar under load; boat then freezes programs and saves every file exactly. It is a few seconds slower and boat keeps the setting for later stops.
 
@@ -97,6 +99,8 @@ cd /home/user/app && nohup npm run dev >/home/user/dev.log 2>&1 &
 A host app that is the controller can use functions instead of scripts; see [As a library](#as-a-library).
 
 ## When it grows and shrinks
+
+On boat, "memory" means the memory of `user.slice`. boat puts everything a user runs there (SSH sessions, commands from the API and their children) and limits it to the machine's RAM minus about 512 MB, with no swap: 3399 MB on `small`, 7424 MB on `default`. A process that crosses the limit is killed while `/proc/meminfo` still shows 15% of RAM available and the swap file unused, so the machine's own numbers never reach a threshold in time. The agent reads the slice's limit and counts whichever is tighter, the machine or the slice (`source.limitCgroup`, default `/sys/fs/cgroup/user.slice`; on a machine where that slice has no limit nothing changes).
 
 The agent samples every 2 seconds, and every half second once memory is tight. It asks to grow when one of these is true:
 
@@ -130,7 +134,7 @@ One policy, as JSON. The controller takes it from `--policy FILE`, from `THESEUS
 | Option | Default | Meaning |
 | - | - | - |
 | `minSize` | `small` | Never shrink below this |
-| `maxSize` | `default` | Never grow above this. `large` needs boat's $100 plan and `xlarge` the $250 plan, so they are opt-in. If the plan does not include a size, theseus reads that from `/limits` and skips it without stopping anything |
+| `maxSize` | `default` | Never grow above this. Bigger sizes cost more and depend on the boat plan, so they are opt-in (on the $20 plan I tested with, `/limits` listed `large` as available and `xlarge` as needing the $100 plan). theseus reads what the plan includes from `/limits` and skips a size it does not have without stopping anything |
 | `dryRun` | `false` | Report only. No stop, no resume, no pause |
 | `grow.onOomKill` | `true` | Grow after a kernel OOM kill |
 | `grow.horizonSec` | `15` | Grow when RAM and swap would run out within this many seconds. `0` turns it off |
@@ -163,7 +167,7 @@ One policy, as JSON. The controller takes it from `--policy FILE`, from `THESEUS
 | `timeouts.stopSec` | `360` | Wait this long for the stop, then cancel it |
 | `timeouts.resumeSec` | `300` | Keep trying the new size this long, then fall back to the old one |
 
-The agent's config file also takes `sandboxId`, `sampleSec`, `notify.url` and `notify.secret` (where to send requests), `notify.command` (a shell command that gets each request as JSON on stdin) and `source.cgroup` (watch one cgroup instead of the machine).
+The agent's config file also takes `sandboxId`, `sampleSec`, `notify.url` and `notify.secret` (where to send requests), `notify.command` (a shell command that gets each request as JSON on stdin), `source.cgroup` (watch one cgroup instead of the machine) and `source.limitCgroup` (the cgroup whose limit caps the workload; `false` turns that off).
 
 `theseus record --seconds 600 --out trace.jsonl` writes what the agent sees, and `theseus replay trace.jsonl --policy p.json` shows what a policy would have done with it. That is the way to tune thresholds for your workload.
 
@@ -197,12 +201,12 @@ theseus has no telemetry. It talks to the boat API and to the controller URL you
 import { Controller, createBoatClient, kvStore } from "@handlemotion/theseus";
 
 const controller = new Controller({
-  boat: createBoatClient({ apiKey: env.BOAT_API_KEY }),
+  boat: createBoatClient({ apiKey: env.BOAT_API_KEY }),   // org: "acme" for an organization wallet
   store: kvStore(env.THESEUS_KV),
   policy: (sandboxId) => ({ minSize: "small", maxSize: "default" }),
   hooks: {
     beforeStop: async ({ sandboxId, to }) => { /* save what the new machine needs */ },
-    afterResume: async ({ sandboxId, resized }) => { /* carry on */ },
+    afterResume: async ({ sandboxId, resized, sameMachine }) => { /* carry on, unless sameMachine: then nothing stopped */ },
     canShrink: ({ sandboxId }) => !isBusy(sandboxId),
   },
   onEvent: (e) => console.log(e.sandboxId, e.message),
@@ -219,7 +223,7 @@ The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The
 - Resize without a restart. Every resize ends every process in the sandbox.
 - Get ahead of a fast allocation. On the recorded trace of 150 MB/s into a 1 GB limit with no swap, the request went out 2 seconds before the kill, which is not enough to stop and resume anything. The OOM kill still triggers the grow, so the second attempt gets the bigger machine.
 - Tell a climb that stops at 87% from one that does not. It will sometimes grow a machine that would have been fine (`test/traces/plateau-93.jsonl` is such a case).
-- Shrink below the data on the disk. `small` and `default` have 51 GB, `large` 111 GB. boat refuses a resume onto a size that cannot hold the disk; theseus then resumes on the old size and that resize still costs a start.
+- Shrink below the data on the disk. boat's docs give `small` and `default` 51 GB and `large` 111 GB (`df` on real sandboxes showed 79 GB and 147 GB file systems, 22 GB of it the base image). boat refuses a resume onto a size that cannot hold the disk; theseus then resumes on the old size.
 - Keep the auto-stop deadline. boat restarts the clock at every resume.
 - Recover from a refusal that only a person can fix. If boat will not resume the sandbox at all (unpaid account, revoked key), theseus reports it as stranded and stops trying. `boat resume <id>` after fixing the cause brings it back; the disk is kept for at least 14 days.
 - Coordinate several controllers. Two controllers for one sandbox need a store that serializes them (a Durable Object does; plain KV or files do not).
@@ -236,7 +240,26 @@ I installed the agent with `theseus setup` on a real boat sandbox (the `default`
 
 `npm run demo` puts it all together on one machine with everything real except boat: a cgroup limited to 1 GB, a job that needs 1.5 GB, the agent, signed requests to the controller, and hook scripts. On 2026-12-12 the agent asked to grow 14 seconds in, paused the job at 17 seconds with 1.2% of RAM left, the kernel killed nothing, and the resume hook started the job again on the doubled limit, where it finished.
 
-Nothing has run against the real boat API yet. I had no boat API key: the sandbox I worked in has none, and the vault had none. So the real stop, the resume on another size, how long they take, and the exact error bodies are taken from boat's documentation and are unverified. The fake cannot prove that boat behaves the way its docs say.
+### Against real boat
+
+On 2026-12-12 the controller and the agent ran against the real boat API, on one throwaway `small` sandbox (22 GB on disk) that was deleted afterwards. What that showed:
+
+| | Result |
+| - | - |
+| Grow `small` to `default` | 9.6 s: checkpoint 0.2 s, stop 6.2 s, resume 2.9 s |
+| Shrink `default` to `small` | 8.6 s: stop 4.2 s, resume 3.1 s |
+| Grow `small` to `large`, shrink `large` to `small` | 7.9 s and 11.5 s |
+| `run --min-gb 8` | grew in 12 s, ran the command, shrank back in 11 s |
+| All eight resizes | stop 3.3 to 12.5 s, resume 2.8 to 4.1 s, first command within 100 ms of ready |
+| What survived | `/home/user`, a folder made at `/`, the enabled services (the agent, and a one-shot unit ran again). Gone: `/tmp`, `~/.cache`, every process, the hostname and IP. The hosted URL and the 30 minute auto-stop TTL stayed; the clock restarted |
+| `xlarge` on the $20 plan | refused from `/limits` before anything stopped. With `/limits` hidden from the controller: stopped, boat answered 403 `machine_class_plan_required` (`requiredPlanDollars: 100`), theseus resumed on `small` and got the same machine back with its processes |
+| Other answers checked | 409 `sandbox_running_stop_first` for a new size on a running sandbox, 400 `invalid_type`, a second stop while one runs (the same operation again), a stop of a stopped sandbox (200), a resume of a running one (200 `running`) |
+| Memory pressure, before the fix | a process growing 40 MB/s was killed with 15% of RAM available and swap unused; the agent asked to grow only after the kill (`test/traces/boat-small-ramp.machine.jsonl`) |
+| Memory pressure, after the fix | the same process: the agent asked 15 s ahead, the sandbox was on `default` 11 s later, and nothing was killed (`test/traces/boat-small-ramp.jsonl`) |
+
+Four things differed from what I had written from the docs, and are fixed: the `user.slice` limit above, the same machine coming back on a same-size resume, `large` being part of the $20 plan, and the status codes of a few answers in the fake.
+
+Not seen on real boat, still from the docs alone: `type_too_small` (a shrink from `large` with 22 GB went through), `rate_limited` with `Retry-After` at a full start limit, a stop that boat cannot complete, and an exact stop.
 
 ## Development
 
