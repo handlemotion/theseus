@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import worker, { type Env } from '../worker/index.ts';
-import { signBody } from '../src/protocol.ts';
+import { deriveSecret, signBody } from '../src/protocol.ts';
 import { FakeBoat } from './fake-boat.ts';
 
 /** The three methods of a KV namespace that the store uses. */
@@ -21,7 +21,7 @@ test('the Worker: a signed request starts a resize, and the cron finishes what t
     const env: Env = { BOAT_API_KEY: boat.apiKey, THESEUS_SECRET: 'worker-secret', THESEUS_KV: kv };
     const body = JSON.stringify({ v: 1, id: 'req_w1', sandboxId: 'bx_worker01', direction: 'grow', reason: 'oom_kill', urgent: true, at: Date.now() });
     // The request context ends at once here, as if the 30 seconds had run out: nothing in the background completes.
-    const res = await worker.fetch(new Request('https://theseus.example.workers.dev/request', { method: 'POST', body, headers: await signBody('worker-secret', body) }), env, { waitUntil: () => undefined });
+    const res = await worker.fetch(new Request('https://theseus.example.workers.dev/request', { method: 'POST', body, headers: await signBody(await deriveSecret('worker-secret', 'bx_worker01'), body) }), env, { waitUntil: () => undefined });
     assert.equal(res.status, 200);
     assert.equal(((await res.json()) as { action: string }).action, 'resizing');
     assert.ok([...kv.map.keys()].some((k) => k.startsWith('theseus:sandbox:')), 'the resize is in KV');

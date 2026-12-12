@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { createBoatClient } from '../src/boat.ts';
 import { Controller } from '../src/controller.ts';
 import { createHandler } from '../src/handler.ts';
+import { deriveSecret } from '../src/protocol.ts';
 import { parseOomKills } from '../src/signals.ts';
 import { FakeBoat } from '../test/fake-boat.ts';
 
@@ -80,7 +81,7 @@ const controller = new Controller({
   policy: { minSize: 'small', maxSize: 'default' },
   onEvent: (e) => say('controller', e.type === 'phase' ? 'phase: ' + e.message : e.message),
 });
-const handler = createHandler({ controller, secret: SECRET, waitUntil: () => undefined });
+const handler = createHandler({ controller, masterSecret: SECRET, waitUntil: () => undefined });
 const server = createServer((req, res) => {
   const chunks: Buffer[] = [];
   req.on('data', (c: Buffer) => chunks.push(c));
@@ -99,7 +100,7 @@ const controllerUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).po
 mkdirSync(join(root, 'etc/theseus'), { recursive: true });
 writeFileSync(
   join(root, 'etc/theseus/config.json'),
-  JSON.stringify({ sandboxId: ID, sampleSec: 0.5, source: { cgroup: cg }, notify: { url: controllerUrl, secret: SECRET }, policy: { freeze: { enabled: true } } }),
+  JSON.stringify({ sandboxId: ID, sampleSec: 0.5, source: { cgroup: cg }, notify: { url: controllerUrl, secret: await deriveSecret(SECRET, ID) }, policy: { freeze: { enabled: true } } }),
 );
 
 function startAgent(): ChildProcess {

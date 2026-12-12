@@ -16,8 +16,9 @@ echo "== theseus hold 5, then status"; theseus hold 5; sleep 3; theseus status |
 echo "== theseus run (big enough already, runs here)"; theseus run -- sh -c 'echo "hello from a tracked job"; exit 3' || echo "   exit code $?"
 echo "== theseus run --min-gb 64 (no boat size is that big)"; theseus run --min-gb 64 -- true || echo "   exit code $?"
 echo "== theseus run --min-gb 12 (needs large; this sandbox may only grow to default)"; theseus run --min-gb 12 -- true || echo "   exit code $?"
+sleep 5
 echo "== theseus jobs"; theseus jobs
 echo "== theseus grow (the agent is in dry-run mode)"; theseus grow
-rm -f /var/lib/theseus/jobs/job_*
+sudo sh -c 'rm -f /var/lib/theseus/jobs/job_*'
 echo "== waiting 65 s for the idle rule"; sleep 65
 sudo journalctl -u theseus -n 6 --no-pager -o cat

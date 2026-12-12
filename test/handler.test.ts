@@ -4,7 +4,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { createBoatClient } from '../src/boat.ts';
 import { Controller } from '../src/controller.ts';
 import { createHandler } from '../src/handler.ts';
-import { isResizeRequest, signBody, verifyBoatWebhook, verifyBody, type ResizeRequest } from '../src/protocol.ts';
+import { deriveSecret, isResizeRequest, signBody, verifyBoatWebhook, verifyBody, type ResizeRequest } from '../src/protocol.ts';
 import { FakeBoat } from './fake-boat.ts';
 
 const ID = 'bx_test0002';
@@ -87,6 +87,24 @@ test('one secret per sandbox: an unknown sandbox gets the same answer as a bad s
   const r = await post(handler, '/request', other, await signBody(SECRET, other));
   assert.equal(r.status, 401);
   assert.deepEqual(r.json, { ok: false, error: 'unauthorized' });
+});
+
+test('with a master secret each sandbox has its own secret and cannot ask for another sandbox', async () => {
+  boat.add('bx_other001', 'small');
+  const handler = createHandler({ controller, masterSecret: 'master-secret' });
+  const mine = await deriveSecret('master-secret', ID);
+  assert.notEqual(mine, await deriveSecret('master-secret', 'bx_other001'));
+  // Signed with this sandbox's secret, but asking for the other one: refused.
+  const forOther = JSON.stringify(ask({ sandboxId: 'bx_other001' }));
+  assert.equal((await post(handler, '/request', forOther, await signBody(mine, forOther))).status, 401);
+  // The master secret itself is not a sandbox secret either.
+  const forMe = JSON.stringify(ask());
+  assert.equal((await post(handler, '/request', forMe, await signBody('master-secret', forMe))).status, 401);
+  assert.deepEqual(boat.writes(), []);
+  assert.equal((await post(handler, '/request', forMe, await signBody(mine, forMe))).status, 200);
+  assert.equal(boat.sandboxes.get(ID)?.type, 'default');
+  assert.equal(boat.sandboxes.get('bx_other001')?.type, 'small');
+  assert.throws(() => createHandler({ controller }), /masterSecret or secret/);
 });
 
 test('/advance moves resizes in progress and needs the signature', async () => {

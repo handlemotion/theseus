@@ -16,7 +16,7 @@ size() { curl -sS "$BOAT/sandboxes/bx_demo0001" -H "Authorization: Bearer $KEY" 
 echo "health:          $(curl -sS "$WORKER/health")"
 echo "before:          $(size)"
 BODY='{"v":1,"id":"req_'$(date +%s)'","sandboxId":"bx_demo0001","direction":"grow","reason":"oom_kill","urgent":true,"at":'$(date +%s000)'}'
-HEADERS=$(node -e 'import("./src/protocol.ts").then(async (p) => { const h = await p.signBody("dev-secret", process.argv[1]); console.log(Object.entries(h).map(([k, v]) => k + ": " + v).join("\n")); })' "$BODY")
+HEADERS=$(node -e 'import("./src/protocol.ts").then(async (p) => { const h = await p.signBody(await p.deriveSecret("dev-secret", "bx_demo0001"), process.argv[1]); console.log(Object.entries(h).map(([k, v]) => k + ": " + v).join("\n")); })' "$BODY")
 ARGS=()
 while IFS= read -r line; do ARGS+=(-H "$line"); done <<< "$HEADERS"
 echo "unsigned request: $(curl -sS -X POST "$WORKER/request" -d "$BODY")"

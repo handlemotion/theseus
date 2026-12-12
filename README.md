@@ -172,13 +172,23 @@ The controller is whatever holds the API key and calls boat. There are four ways
 
 `theseus watch <id>...` pulls. It reads the agent's status file through boat's command API and acts on what it finds. Add `--metrics` and it also decides from boat's own 30-second metrics, which works with no agent in the sandbox at all, though it is too slow to get ahead of an OOM kill.
 
-`theseus serve --port 8787` receives. The agent POSTs a signed request (HMAC-SHA256 with a shared secret) the moment it wants a resize. Install with `theseus install <id> --url https://your-host` and set `THESEUS_SECRET` on the server to the secret that command prints.
+`theseus serve --port 8787` receives. The agent POSTs a signed request (HMAC-SHA256) the moment it wants a resize. Install with `theseus install <id> --url https://your-host` and set `THESEUS_SECRET` on the server to the master secret that command prints. Each sandbox gets its own secret, derived from the master, so a sandbox can ask about itself and about no other.
 
 `worker/` is the same receiver as a Cloudflare Worker, with its state in KV and a cron every minute that finishes what a request could not. A Worker may keep working for 30 seconds after it answers, so a slow resize can leave a sandbox stopped for up to a minute until the cron comes round.
 
 A host app can be the controller itself through the library; see [As a library](#as-a-library). [docs/dorks.md](docs/dorks.md) works that out for Dorks, with the controller in a Durable Object.
 
 A sandbox that started with a boat network policy can only call the boat API as itself, and an outbound `deny` policy blocks the POST to your receiver. Pull mode works there, because the controller calls boat and nothing has to leave the sandbox.
+
+## Trust and secrets
+
+The boat API key stays with the controller. It is never copied into a sandbox, and every log line, event and stored record goes through a filter that removes anything shaped like a boat key.
+
+What a sandbox can do is ask. The controller decides, with its own policy: an agent cannot force past the cooldown, the budget or the size limits, and with `theseus serve` or the Worker it cannot ask for a different sandbox.
+
+The agent runs as root inside the sandbox, because it has to read kernel counters and signal other users' processes. On boat the sandbox user has passwordless sudo, so that is no new power. The agent still treats the folder where users drop requests and jobs as untrusted: it does not follow links there, it writes its own files in a folder only root can write to, and a job runs as the user who submitted it.
+
+theseus has no telemetry. It talks to the boat API and to the controller URL you configure.
 
 ## As a library
 
@@ -201,7 +211,7 @@ const reply = await controller.request({ sandboxId, direction: "grow", reason: "
 if (reply.action === "resizing") await controller.settle(sandboxId);   // or call advance() from a cron or alarm
 ```
 
-The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The agent and a file store are in `@handlemotion/theseus/node`. The decision engine (`step`) is a pure function over samples, if you want to run it somewhere else. Nothing in theseus sends data anywhere except to the boat API and to the controller URL you configure.
+The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The agent and a file store are in `@handlemotion/theseus/node`. The decision engine (`step`) is a pure function over samples, if you want to run it somewhere else.
 
 ## What it cannot do
 

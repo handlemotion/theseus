@@ -18,7 +18,7 @@ export { createBoatClient, BoatError, redact, isSandboxId, DEFAULT_BASE_URL } fr
 export type { BoatApi, BoatClientOptions, CommandRequest, CommandResult, CommandStatus, MetricsResponse, Sandbox, SandboxState, StopOperation } from './boat.ts';
 export { MemoryStore, kvStore } from './store.ts';
 export type { StateStore, KvLike } from './store.ts';
-export { signBody, verifyBody, verifyBoatWebhook, isResizeRequest, newId, SIGNATURE_HEADER, TIMESTAMP_HEADER } from './protocol.ts';
+export { signBody, verifyBody, verifyBoatWebhook, deriveSecret, isResizeRequest, newId, SIGNATURE_HEADER, TIMESTAMP_HEADER } from './protocol.ts';
 export type { ControllerReply, ResizeRequest } from './protocol.ts';
 export { Controller, ResizeRefused } from './controller.ts';
 export type { ControllerEvent, ControllerHooks, ControllerOptions, HookContext, Outcome, Phase, RequestInput, ResizeOp, RunOptions, RunResult, SandboxRecord, Status } from './controller.ts';

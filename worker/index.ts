@@ -18,7 +18,7 @@ import { Controller, createBoatClient, createHandler, kvStore, type KvLike, type
 export interface Env {
   /** wrangler secret put BOAT_API_KEY */
   BOAT_API_KEY: string;
-  /** wrangler secret put THESEUS_SECRET: the secret "theseus install --url" printed */
+  /** wrangler secret put THESEUS_SECRET: the master secret. Use the same value for "theseus install --url". */
   THESEUS_SECRET: string;
   /** Optional: the signing secret of a boat webhook that points at /boat */
   THESEUS_BOAT_WEBHOOK_SECRET?: string;
@@ -47,7 +47,7 @@ export default {
   fetch(request: Request, env: Env, ctx: Context): Promise<Response> {
     const handler = createHandler({
       controller: controllerFor(env),
-      secret: env.THESEUS_SECRET,
+      masterSecret: env.THESEUS_SECRET,
       boatWebhookSecret: env.THESEUS_BOAT_WEBHOOK_SECRET,
       waitUntil: (p) => ctx.waitUntil(p),
     });

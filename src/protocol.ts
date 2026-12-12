@@ -53,6 +53,14 @@ function sameString(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * The secret of one sandbox, made from a master secret that only the controller holds. Each agent
+ * gets its own, so a sandbox can sign requests about itself and about no other sandbox.
+ */
+export async function deriveSecret(masterSecret: string, sandboxId: string): Promise<string> {
+  return 'ths_' + (await hmacHex(masterSecret, 'theseus-agent:' + sandboxId));
+}
+
 export const TIMESTAMP_HEADER = 'x-theseus-timestamp';
 export const SIGNATURE_HEADER = 'x-theseus-signature';
 
