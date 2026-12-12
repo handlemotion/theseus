@@ -10,12 +10,12 @@ import { Controller, ResizeRefused, type ControllerEvent, type ResizeOp, type St
 import { newEngineState, step, type EngineContext } from './decide.ts';
 import { createHandler } from './handler.ts';
 import { resolvePolicy, PolicyError, type Policy, type PolicyInput } from './policy.ts';
-import { newId, type ControllerReply } from './protocol.ts';
+import { deriveSecret, newId, type ControllerReply } from './protocol.ts';
 import { parseTrace } from './signals.ts';
-import { isSize, ladder, nextDown, nextUp, sizeFromMemTotalKb, SIZE_SPECS, type Size } from './sizes.ts';
+import { isSize, ladder, nextDown, nextUp, sizeFromMemTotalKb, sizeIndex, SIZES, SIZE_SPECS, smallestWithMemory, type Size } from './sizes.ts';
 import { Agent, loadConfig, VERSION, type AgentConfig, type AgentStatus, type SpoolRequest } from './node/agent.ts';
 import { FileStore, readJson, writeJsonAtomic } from './node/file-store.ts';
-import { createJob, ensureJobsDir, listJobs, saveJob } from './node/jobs.ts';
+import { ensureJobDirs, listJobs, newSubmission, submitDone, submitJob, writeSpool } from './node/jobs.ts';
 import { bootId, hookAbort, hookCheckpoint, hookResume, type OpInfo } from './node/ops.ts';
 import { resolvePaths } from './node/paths.ts';
 import { Sampler } from './node/sampler.ts';
@@ -33,7 +33,7 @@ From outside the sandbox (reads the boat API key from BOAT_API_KEY):
 
 Inside the sandbox:
   theseus agent                          the daemon (systemd runs it)
-  theseus setup                          write config, hook folders and the systemd unit (root)
+  theseus setup [--remove]               write config, hook folders and the systemd unit (root)
   theseus status                         what the agent sees and what it would do
   theseus grow | shrink [--to SIZE]      ask the controller for a resize
   theseus run [--min-gb N] -- CMD        run CMD; it starts again if a resize cuts it short
@@ -84,6 +84,7 @@ interface Flags {
   size?: string;
   metrics?: boolean;
   'no-systemd'?: boolean;
+  remove?: boolean;
   help?: boolean;
   version?: boolean;
   'no-wait'?: boolean;
@@ -221,11 +222,11 @@ async function cmdWatch(ids: string[], flags: Flags): Promise<void> {
 
 async function cmdServe(flags: Flags): Promise<void> {
   const secret = process.env['THESEUS_SECRET'];
-  if (!secret) fail('set THESEUS_SECRET to the secret the agents sign with (the one "theseus install --url" printed)');
+  if (!secret) fail('set THESEUS_SECRET to the master secret (the one "theseus install --url" used or printed)');
   const controller = makeController(flags, true);
   const handler = createHandler({
     controller,
-    secret,
+    masterSecret: secret,
     boatWebhookSecret: process.env['THESEUS_BOAT_WEBHOOK_SECRET'],
     // This process stays alive, so the resize simply carries on after the answer is sent.
     waitUntil: () => undefined,
@@ -292,12 +293,13 @@ async function cmdInstall(id: string, flags: Flags): Promise<void> {
   const config: AgentConfig = { sandboxId: id, policy: input };
   let printedSecret: string | null = null;
   if (flags.url) {
-    let secret = process.env['THESEUS_SECRET'];
-    if (!secret) {
-      secret = newId('ths') + newId('');
-      printedSecret = secret;
+    // The sandbox gets a secret of its own, derived from the master. The master never leaves here.
+    let master = process.env['THESEUS_SECRET'];
+    if (!master) {
+      master = newId('thm') + newId('');
+      printedSecret = master;
     }
-    config.notify = { url: flags.url.replace(/\/+$/, '').replace(/\/request$/, '') + '/request', secret };
+    config.notify = { url: flags.url.replace(/\/+$/, '').replace(/\/request$/, '') + '/request', secret: await deriveSecret(master, id) };
   }
   const script = [
     'set -e',
@@ -317,19 +319,30 @@ async function cmdInstall(id: string, flags: Flags): Promise<void> {
   });
   if (r.exitCode !== 0) fail('install failed in the sandbox: ' + (r.stderr || r.stdout).trim().slice(-500));
   out(r.stdout.trim());
-  if (printedSecret) out('Set this on the controller (it is shown once):\n  THESEUS_SECRET=' + printedSecret);
+  if (printedSecret) out('Set this on the controller, and in your shell before the next "theseus install" (it is shown once):\n  THESEUS_SECRET=' + printedSecret);
   else if (!flags.url) out('No controller URL given: run "theseus watch ' + id + '" somewhere to act on what the agent asks.');
 }
 
 // --- commands that run inside the sandbox ----------------------------------------------------
 
+function cmdRemove(): void {
+  if (process.getuid?.() !== 0) fail('run it as root (sudo theseus setup --remove)');
+  spawnSync('systemctl', ['disable', '--now', 'theseus.service'], { encoding: 'utf8' });
+  for (const f of ['/etc/systemd/system/theseus.service', '/usr/local/bin/theseus', '/usr/local/lib/theseus/theseus.mjs']) rmSync(f, { force: true });
+  spawnSync('systemctl', ['daemon-reload']);
+  const paths = resolvePaths();
+  out('theseus agent removed. Left in place: ' + paths.configFile + ', ' + paths.hooksDir + ' and ' + paths.stateDir);
+}
+
 function cmdSetup(flags: Flags): void {
+  if (flags.remove) {
+    cmdRemove();
+    return;
+  }
   if (process.getuid?.() !== 0) fail('setup writes to /etc and /usr/local: run it as root (sudo theseus setup)');
   const paths = resolvePaths();
   for (const d of ['checkpoint.d', 'resume.d', 'abort.d']) mkdirSync(join(paths.hooksDir, d), { recursive: true });
-  mkdirSync(join(paths.stateDir, 'spool'), { recursive: true });
-  chmodSync(join(paths.stateDir, 'spool'), 0o1777);
-  ensureJobsDir(paths);
+  ensureJobDirs(paths);
   const b64 = process.env['THESEUS_CONFIG_B64'];
   if (b64) {
     writeFileSync(paths.configFile, JSON.stringify(JSON.parse(Buffer.from(b64, 'base64').toString('utf8')), null, 2) + '\n', { mode: 0o600 });
@@ -412,7 +425,7 @@ async function cmdAskLocal(direction: 'grow' | 'shrink', flags: Flags): Promise<
   const before = readAgentStatus();
   if (!before || Date.now() - before.at > 30_000) fail('the agent is not running here, so there is nobody to pass the request on. From outside: theseus ' + direction + ' <sandbox id>');
   const request: SpoolRequest = { direction, want: flags.to, reason: 'manual' };
-  writeJsonAtomic(join(paths.stateDir, 'spool', newId('ask') + '.json'), request);
+  writeSpool(paths, newId('ask') + '.json', request);
   const t0 = Date.now();
   while (Date.now() - t0 < 25_000) {
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -438,8 +451,12 @@ async function cmdRunLocal(command: string[], flags: Flags): Promise<void> {
     return !!s && Date.now() - s.at < 30_000;
   })();
   if (!bigEnough) {
+    const want = smallestWithMemory(minGb ?? 0, SIZES);
+    if (!want) fail('no boat size has ' + minGb + ' GB of RAM (the biggest, xlarge, has 32)');
+    const max = readAgentStatus()?.maxSize;
+    if (max && sizeIndex(want) > sizeIndex(max)) fail(minGb + ' GB needs the ' + want + ' size, and this sandbox may only grow to ' + max + ' (maxSize)', 3);
     if (!agentUp) fail('this machine has ' + haveGb.toFixed(1) + ' GB and no theseus agent to ask for more. From outside: theseus run <sandbox id> --min-gb ' + minGb + ' -- ...');
-    const job = createJob(paths, { argv: command, cwd: process.cwd(), minMemoryGB: minGb, retry: !flags['no-retry'], shrinkAfter: !flags['no-shrink'], keepEnv: flags.env });
+    const job = submitJob(paths, newSubmission({ argv: command, cwd: process.cwd(), minMemoryGB: minGb, retry: !flags['no-retry'], shrinkAfter: !flags['no-shrink'], keepEnv: flags.env }));
     out('queued as ' + job.id + ': this machine has ' + haveGb.toFixed(1) + ' GB, the command wants ' + minGb + '.');
     out('The agent asks for a bigger machine; the sandbox then stops and comes back, and the command runs there.');
     out('This shell ends with the stop. Afterwards: theseus jobs, and the output is in ' + job.logFile);
@@ -447,15 +464,15 @@ async function cmdRunLocal(command: string[], flags: Flags): Promise<void> {
   }
   // Big enough already: run here, but on the record, so a resize in the middle starts it again.
   const tracked = agentUp && !flags['no-retry'];
-  const job = tracked ? createJob(paths, { argv: command, cwd: process.cwd(), retry: true, shrinkAfter: false, keepEnv: flags.env, state: 'running' }) : null;
   const [cmd, ...args] = command as [string, ...string[]];
   const child = spawn(cmd, args, { stdio: 'inherit' });
-  if (job) {
-    job.pid = child.pid ?? null;
-    job.bootId = bootId();
-    job.attempts = 1;
-    job.startedAt = Date.now();
-    saveJob(paths, job);
+  let jobId: string | null = null;
+  if (tracked && child.pid) {
+    try {
+      jobId = submitJob(paths, newSubmission({ argv: command, cwd: process.cwd(), retry: true, shrinkAfter: false, keepEnv: flags.env, running: { pid: child.pid, bootId: bootId() } })).id;
+    } catch {
+      jobId = null; // The spool is not writable; the command still runs, it is just not on the record.
+    }
   }
   const code = await new Promise<number>((resolve) => {
     child.on('error', (err) => {
@@ -464,18 +481,18 @@ async function cmdRunLocal(command: string[], flags: Flags): Promise<void> {
     });
     child.on('exit', (c, signal) => resolve(c ?? (signal ? 128 : 1)));
   });
-  if (job) {
-    job.state = code === 0 ? 'done' : 'failed';
-    job.exitCode = code;
-    job.finishedAt = Date.now();
-    job.pid = null;
-    saveJob(paths, job);
+  if (jobId) {
+    try {
+      submitDone(paths, jobId, code);
+    } catch {
+      // The agent notices by itself that the process is gone.
+    }
   }
   process.exit(code);
 }
 
 function cmdJobs(flags: Flags): void {
-  const jobs = listJobs(resolvePaths()).map((j) => j.job);
+  const jobs = listJobs(resolvePaths());
   if (flags.json) {
     out(JSON.stringify(jobs, null, 2));
     return;
@@ -620,6 +637,7 @@ export async function main(argv: string[]): Promise<void> {
       size: { type: 'string' },
       metrics: { type: 'boolean' },
       'no-systemd': { type: 'boolean' },
+      remove: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean', short: 'v' },
     },

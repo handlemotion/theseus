@@ -84,9 +84,9 @@ export class FakeBoat {
     return sandbox;
   }
 
-  async start(): Promise<this> {
+  async start(port = 0): Promise<this> {
     this.server = createServer((req, res) => void this.handle(req, res));
-    await new Promise<void>((resolve) => (this.server as Server).listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => (this.server as Server).listen(port, '127.0.0.1', resolve));
     this.url = 'http://127.0.0.1:' + ((this.server as Server).address() as AddressInfo).port + '/api/v1';
     return this;
   }

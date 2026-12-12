@@ -1,0 +1,17 @@
+name = "theseus"
+main = "index.ts"
+compatibility_date = "2026-11-01"
+
+# npx wrangler kv namespace create THESEUS_KV, then put the id here
+kv_namespaces = [{ binding = "THESEUS_KV", id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" }]
+
+[triggers]
+crons = ["* * * * *"]
+
+# Secrets, set once:
+#   npx wrangler secret put BOAT_API_KEY
+#   npx wrangler secret put THESEUS_SECRET
+# Optional:
+#   npx wrangler secret put THESEUS_BOAT_WEBHOOK_SECRET
+# [vars]
+# THESEUS_POLICY = '{"maxSize":"large"}'

@@ -8,6 +8,8 @@ export interface ProcInfo {
   comm: string;
   state: string;
   rssKb: number;
+  /** Base names of the first two words of the command line, when they could be read. */
+  argv?: string[];
 }
 
 const PAGE_KB = 4;
@@ -34,7 +36,16 @@ export function listProcesses(procRoot = '/proc'): ProcInfo[] {
     if (!/^\d+$/.test(name)) continue;
     try {
       const info = parseProcStat(readFileSync(join(procRoot, name, 'stat'), 'utf8'));
-      if (info) out.push(info);
+      if (!info) continue;
+      try {
+        // The kernel's process name is no help for Node programs (they are all "MainThread"),
+        // so the protect list is also matched against what was actually started.
+        const words = readFileSync(join(procRoot, name, 'cmdline'), 'utf8').split('\0').filter(Boolean).slice(0, 2);
+        info.argv = words.map((word) => word.split('/').pop() ?? word);
+      } catch {
+        // Not readable; the process name alone decides.
+      }
+      out.push(info);
     } catch {
       // The process ended while we were reading.
     }
@@ -69,7 +80,7 @@ export interface Group {
 }
 
 export interface PickOptions {
-  /** Name prefixes that make a whole group untouchable. */
+  /** Prefixes of a process name, or of the program or script it runs, that make a whole group untouchable. */
   protect: readonly string[];
   /** The agent's own pid; its group is never picked. */
   selfPid: number;
@@ -98,7 +109,7 @@ export function pickGroup(procs: readonly ProcInfo[], options: PickOptions): Gro
     g.pids.push(p.pid);
     if (!g.comms.includes(p.comm)) g.comms.push(p.comm);
     const kernelThread = p.ppid === 2 || p.pid === 2;
-    const protectedName = options.protect.some((prefix) => p.comm.startsWith(prefix));
+    const protectedName = options.protect.some((prefix) => p.comm.startsWith(prefix) || (p.argv ?? []).some((word) => word.startsWith(prefix)));
     if (p.pid === 1 || p.pgid <= 1 || kernelThread || protectedName || p.pid === options.selfPid || (self && p.pgid === self.pgid)) g.blocked = true;
   }
   const candidates = [...groups.values()].filter((g) => !g.blocked && g.rssKb > 0).sort((a, b) => b.rssKb - a.rssKb);

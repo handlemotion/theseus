@@ -1,14 +1,20 @@
 import type { Controller } from './controller.ts';
-import { isResizeRequest, verifyBoatWebhook, verifyBody, type ControllerReply } from './protocol.ts';
+import { deriveSecret, isResizeRequest, verifyBoatWebhook, verifyBody, type ControllerReply } from './protocol.ts';
 import { redact } from './boat.ts';
 
 export interface HandlerOptions {
   controller: Controller;
   /**
-   * The secret the agents sign their requests with. Pass a function to use one secret per sandbox
-   * (recommended when sandboxes belong to different people); return null for an unknown sandbox.
+   * The master secret. Each sandbox signs with its own secret derived from this one
+   * (deriveSecret), which is what "theseus install --url" puts in the sandbox. A sandbox can
+   * therefore ask about itself only. Give this or `secret`.
    */
-  secret: string | ((sandboxId: string) => string | null | Promise<string | null>);
+  masterSecret?: string;
+  /**
+   * Instead of masterSecret: one secret for every agent (any agent can then ask for any sandbox),
+   * or a function that returns the secret of one sandbox and null for a sandbox it does not know.
+   */
+  secret?: string | ((sandboxId: string) => string | null | Promise<string | null>);
   /** The signing secret of a boat webhook endpoint. Enables POST /boat. Optional. */
   boatWebhookSecret?: string;
   /**
@@ -29,8 +35,8 @@ function json(status: number, body: unknown): Response {
  * A fetch-style handler for the controller. It runs anywhere a Request goes in and a Response
  * comes out: a Cloudflare Worker, Bun.serve, Deno.serve, or Node through `theseus serve`.
  *
- *   POST /request   a signed resize request from an agent
- *   POST /advance   move every resize in progress one step (call it from a cron)
+ *   POST /request   a resize request from an agent, signed with that sandbox's secret
+ *   POST /advance   move every resize in progress one step (call it from a cron; signed with the master secret)
  *   POST /boat      a boat webhook (sandbox.archived, sandbox.ready): advance that sandbox at once
  *   GET  /health
  */
@@ -38,6 +44,12 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
   const { controller } = options;
   const now = options.now ?? (() => Date.now());
   const maxBody = options.maxBodyBytes ?? 64 * 1024;
+  if (!options.masterSecret && !options.secret) throw new Error('createHandler needs masterSecret or secret');
+  const secretFor = async (sandboxId: string): Promise<string | null> => {
+    if (options.masterSecret) return deriveSecret(options.masterSecret, sandboxId);
+    return typeof options.secret === 'function' ? options.secret(sandboxId) : (options.secret ?? null);
+  };
+  const adminSecret = options.masterSecret ?? (typeof options.secret === 'string' ? options.secret : null);
   const background = (p: Promise<unknown>): void => {
     const safe = p.catch(() => undefined);
     if (options.waitUntil) options.waitUntil(safe);
@@ -60,7 +72,7 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
           return json(400, { ok: false, error: 'invalid_json' });
         }
         if (!isResizeRequest(parsed)) return json(400, { ok: false, error: 'invalid_request' });
-        const secret = typeof options.secret === 'function' ? await options.secret(parsed.sandboxId) : options.secret;
+        const secret = await secretFor(parsed.sandboxId);
         // Same answer for an unknown sandbox and a bad signature, so the endpoint does not confirm ids.
         if (!secret) return json(401, { ok: false, error: 'unauthorized' });
         const check = await verifyBody(secret, body, request.headers, now());
@@ -76,9 +88,8 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
       }
 
       if (path === '/advance') {
-        const secret = typeof options.secret === 'function' ? null : options.secret;
-        if (!secret) return json(404, { ok: false, error: 'not_found' });
-        const check = await verifyBody(secret, body, request.headers, now());
+        if (!adminSecret) return json(404, { ok: false, error: 'not_found' });
+        const check = await verifyBody(adminSecret, body, request.headers, now());
         if (!check.ok) return json(401, { ok: false, error: 'unauthorized' });
         const ops = await controller.advanceAll();
         return json(200, { ok: true, active: ops.filter((o) => o.phase !== 'done' && o.phase !== 'failed').map((o) => ({ sandboxId: o.sandboxId, phase: o.phase })) });

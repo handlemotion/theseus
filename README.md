@@ -18,6 +18,8 @@ theseus install bx_abc12345 --dry-run    # put the agent in the sandbox
 theseus watch bx_abc12345 --dry-run      # be the controller; leave this running
 ```
 
+`theseus install` copies one file into the sandbox and starts it as a systemd service; `sudo theseus setup --remove` inside the sandbox takes it out again. On a boat `default` sandbox the agent used 61 MB of memory.
+
 With `--dry-run` both halves only report what they would do. Watch it for a day, then run the two commands again without the flag. `theseus status bx_abc12345` shows the size, the sizes your plan allows, how many starts you have left, and the last resizes.
 
 `theseus watch` polls the sandbox over the boat API every 5 seconds, so it needs no public URL and runs on a laptop, a small server or a CI runner. For something that reacts faster and survives restarts, see [Running the controller](#running-the-controller).
@@ -118,7 +120,7 @@ With `freeze.enabled`, the agent pauses (SIGSTOP) the process group that holds t
 - What the pause does is stop the allocation. The kernel then does not get to pick a victim (which might be your editor session or the agent harness instead of the test runner), and the sandbox stays responsive enough for checkpoint hooks to run.
 - If no resize comes (the controller says no, or does not answer within `freeze.maxSec`, 120 seconds), the agent sends SIGCONT and the process carries on as before.
 
-The agent never pauses a group that contains a process whose name starts with an entry of `freeze.protect` (systemd, sshd, boat's own agent, Docker, theseus). Add your own agent harness to that list. A paused process misses heartbeats and timeouts, so leave this off unless the heavy process is a batch job. It is off by default.
+The agent never pauses a group that contains a process whose name, or whose program on the command line, starts with an entry of `freeze.protect` (systemd, sshd, boat's own agent, Docker, theseus). Add your own agent harness to that list. A paused process misses heartbeats and timeouts, so leave this off unless the heavy process is a batch job. It is off by default.
 
 ## Configuration
 
@@ -166,15 +168,27 @@ The agent's config file also takes `sandboxId`, `sampleSec`, `notify.url` and `n
 
 ## Running the controller
 
-The controller is whatever holds the API key and calls boat. There are three ways to run it.
+The controller is whatever holds the API key and calls boat. There are four ways to run it.
 
 `theseus watch <id>...` pulls. It reads the agent's status file through boat's command API and acts on what it finds. Add `--metrics` and it also decides from boat's own 30-second metrics, which works with no agent in the sandbox at all, though it is too slow to get ahead of an OOM kill.
 
-`theseus serve --port 8787` receives. The agent POSTs a signed request (HMAC-SHA256 with a shared secret) the moment it wants a resize. Install with `theseus install <id> --url https://your-host` and set `THESEUS_SECRET` on the server to the secret that command prints.
+`theseus serve --port 8787` receives. The agent POSTs a signed request (HMAC-SHA256) the moment it wants a resize. Install with `theseus install <id> --url https://your-host` and set `THESEUS_SECRET` on the server to the master secret that command prints. Each sandbox gets its own secret, derived from the master, so a sandbox can ask about itself and about no other.
 
-A host app can be the controller itself through the library; see [As a library](#as-a-library).
+`worker/` is the same receiver as a Cloudflare Worker, with its state in KV and a cron every minute that finishes what a request could not. A Worker may keep working for 30 seconds after it answers, so a slow resize can leave a sandbox stopped for up to a minute until the cron comes round.
+
+A host app can be the controller itself through the library; see [As a library](#as-a-library). [docs/dorks.md](docs/dorks.md) works that out for Dorks, with the controller in a Durable Object.
 
 A sandbox that started with a boat network policy can only call the boat API as itself, and an outbound `deny` policy blocks the POST to your receiver. Pull mode works there, because the controller calls boat and nothing has to leave the sandbox.
+
+## Trust and secrets
+
+The boat API key stays with the controller. It is never copied into a sandbox, and every log line, event and stored record goes through a filter that removes anything shaped like a boat key.
+
+What a sandbox can do is ask. The controller decides, with its own policy: an agent cannot force past the cooldown, the budget or the size limits, and with `theseus serve` or the Worker it cannot ask for a different sandbox.
+
+The agent runs as root inside the sandbox, because it has to read kernel counters and signal other users' processes. On boat the sandbox user has passwordless sudo, so that is no new power. The agent still treats the folder where users drop requests and jobs as untrusted: it does not follow links there, it writes its own files in a folder only root can write to, and a job runs as the user who submitted it.
+
+theseus has no telemetry. It talks to the boat API and to the controller URL you configure.
 
 ## As a library
 
@@ -197,7 +211,7 @@ const reply = await controller.request({ sandboxId, direction: "grow", reason: "
 if (reply.action === "resizing") await controller.settle(sandboxId);   // or call advance() from a cron or alarm
 ```
 
-The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The agent and a file store are in `@handlemotion/theseus/node`. The decision engine (`step`) is a pure function over samples, if you want to run it somewhere else. Nothing in theseus sends data anywhere except to the boat API and to the controller URL you configure.
+The main export has no Node APIs in it, so it runs in a Worker, Bun or Deno. The agent and a file store are in `@handlemotion/theseus/node`. The decision engine (`step`) is a pure function over samples, if you want to run it somewhere else.
 
 ## What it cannot do
 
@@ -217,6 +231,8 @@ The controller runs against a fake boat API (`test/fake-boat.ts`), an HTTP serve
 
 The agent's tests run hook scripts, pause and resume a real process group, start and restart jobs, and replay the traces through the whole agent with a stand-in controller.
 
+I installed the agent with `theseus setup` on a real boat sandbox (the `default` size, in dry-run mode) and used the in-sandbox commands there: `status`, `hold`, `release`, `run`, `jobs` and `grow`. After one idle minute it reported that it would shrink the sandbox to `small` with 1368 MB in use.
+
 `npm run demo` puts it all together on one machine with everything real except boat: a cgroup limited to 1 GB, a job that needs 1.5 GB, the agent, signed requests to the controller, and hook scripts. On 2026-12-12 the agent asked to grow 14 seconds in, paused the job at 17 seconds with 1.2% of RAM left, the kernel killed nothing, and the resume hook started the job again on the doubled limit, where it finished.
 
 Nothing has run against the real boat API yet. I had no boat API key: the sandbox I worked in has none, and the vault had none. So the real stop, the resume on another size, how long they take, and the exact error bodies are taken from boat's documentation and are unverified. The fake cannot prove that boat behaves the way its docs say.
@@ -229,4 +245,8 @@ npm run check        # lint, typecheck, tests
 npm run build        # dist/theseus.mjs (one file) and dist/lib
 ```
 
-Tests need Node 22.18 or later, because they run the TypeScript sources directly. MIT licence.
+Tests need Node 22.18 or later, because they run the TypeScript sources directly.
+
+To try things without a boat account, `node scripts/fake-boat-server.ts` serves the stand-in API from the tests on port 8790; point the CLI at it with `BOAT_API_BASE`. `scripts/try-worker.sh`, `scripts/try-hooks.sh` and `scripts/try-install.sh` are the manual checks I ran, and `npm run demo` is the end-to-end run.
+
+MIT licence.

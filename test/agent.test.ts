@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,8 +8,8 @@ import { Agent, type AgentConfig, type AgentStatus } from '../src/node/agent.ts'
 import { FileStore, readJson, writeJsonAtomic } from '../src/node/file-store.ts';
 import { freezeGroup, parseProcStat, pickGroup, thawGroup, type ProcInfo } from '../src/node/freeze.ts';
 import { listHooks, runHooks } from '../src/node/hooks.ts';
-import { createJob, ensureJobsDir, listJobs, saveJob } from '../src/node/jobs.ts';
-import { hookAbort, hookCheckpoint, hookResume, readFrozen, readLastOp, readPending, writeFrozen } from '../src/node/ops.ts';
+import { acceptJob, drainSpool, listJobs, newSubmission, submitDone, submitJob, writeSpool } from '../src/node/jobs.ts';
+import { bootId, hookAbort, hookCheckpoint, hookResume, readFrozen, readLastOp, readPending, writeFrozen } from '../src/node/ops.ts';
 import { resolvePaths, type Paths } from '../src/node/paths.ts';
 import { DEFAULT_PROTECT, resolvePolicy } from '../src/policy.ts';
 import { verifyBody, type ControllerReply, type ResizeRequest } from '../src/protocol.ts';
@@ -190,6 +190,16 @@ test('a protected name anywhere in a group protects the whole group', () => {
   assert.equal(g?.pgid, 8000);
 });
 
+test('the protect list also matches the command line, because every Node program is named "MainThread"', () => {
+  const table: ProcInfo[] = [
+    { ...P(100, 100, 'MainThread', 500), argv: ['node', 'dorks-bridge'] },
+    { ...P(200, 200, 'MainThread', 400), argv: ['node', 'vitest'] },
+  ];
+  const opts = { selfPid: 1, usedKb: 1000 * 1024, minSharePct: 10 };
+  assert.equal(pickGroup(table, { ...opts, protect: DEFAULT_PROTECT })?.pgid, 100);
+  assert.equal(pickGroup(table, { ...opts, protect: [...DEFAULT_PROTECT, 'dorks-bridge'] })?.pgid, 200);
+});
+
 test('pickGroup gives up when the heaviest group is not worth pausing, and honours a pid filter', () => {
   assert.equal(pick({ usedKb: 16_000 * 1024 }), null, '1.8 GB of 16 GB is under the 25% share');
   assert.equal(pick({ only: new Set([8000]), minSharePct: 1 })?.pgid, 8000);
@@ -302,7 +312,7 @@ test('agent: a hold file blocks the shrink', async () => {
 test('agent: a manual request from inside the sandbox is passed on, and the answer is recorded', async () => {
   const h = harness([fake(0), fake(2), fake(4)], { sandboxId: 'bx_agent001', notify: { url: 'https://controller.test/request' } }, (req) => ({ ok: true, action: 'resizing', sandboxId: req.sandboxId, from: 'small', to: 'default' }));
   await h.agent.boot();
-  writeJsonAtomic(join(h.paths.stateDir, 'spool', 'ask_1.json'), { direction: 'grow', want: 'default', reason: 'manual' });
+  writeSpool(h.paths, 'ask_1.json', { direction: 'grow', want: 'default', reason: 'manual' });
   await h.agent.tick();
   assert.equal(h.sent.length, 1);
   assert.equal(h.sent[0]?.req.reason, 'manual');
@@ -368,40 +378,117 @@ async function until(check: () => boolean, ms = 5000): Promise<void> {
 test('a queued job runs once the machine is big enough, and its output is kept', async () => {
   const h = harness([fake(0), fake(2), fake(4)], {}, () => null, { size: 'default' });
   await h.agent.boot();
-  const job = createJob(h.paths, { argv: ['sh', '-c', 'echo built with $THESEUS_JOB_ATTEMPT; exit 4'], cwd: h.paths.stateDir, minMemoryGB: 8, shrinkAfter: false });
-  await h.agent.tick();
-  await until(() => listJobs(h.paths)[0]?.job.state === 'failed');
-  const done = listJobs(h.paths)[0]?.job;
+  const { id, logFile } = submitJob(h.paths, newSubmission({ argv: ['sh', '-c', 'echo built with $THESEUS_JOB_ATTEMPT; exit 4'], cwd: h.paths.stateDir, minMemoryGB: 8, shrinkAfter: false }));
+  await h.agent.tick(); // picks the job up from the spool
+  await h.agent.tick(); // starts it
+  await until(() => listJobs(h.paths)[0]?.state === 'failed');
+  const done = listJobs(h.paths)[0];
+  assert.equal(done?.id, id);
   assert.equal(done?.exitCode, 4);
   assert.equal(done?.attempts, 1);
-  assert.equal(readFileSync(job.logFile, 'utf8'), 'built with 1\n');
+  assert.equal(done?.uid, process.getuid?.());
+  assert.equal(readFileSync(logFile, 'utf8'), 'built with 1\n');
+  assert.deepEqual(readdirSync(join(h.paths.stateDir, 'spool')), [], 'the spool is emptied');
 });
 
 test('a job that a resize cut short is started again on the new machine', async () => {
-  const h = harness([fake(0), fake(2)], {}, () => null, { size: 'default' });
-  ensureJobsDir(h.paths);
-  const job = createJob(h.paths, { argv: ['sh', '-c', 'echo attempt $THESEUS_JOB_ATTEMPT'], cwd: h.paths.stateDir, state: 'running' });
-  // As it was left on the old machine: running, with that machine's boot id.
-  saveJob(h.paths, { ...job, attempts: 1, pid: 12345, bootId: 'the-old-machine', startedAt: Date.now() - 60_000 });
+  const h = harness([fake(0), fake(2), fake(4)], {}, () => null, { size: 'default' });
+  await h.agent.boot();
+  // Registered as running in somebody's shell on the old machine: that machine's boot id, a pid that is gone.
+  const { logFile } = submitJob(h.paths, newSubmission({ argv: ['sh', '-c', 'echo attempt $THESEUS_JOB_ATTEMPT'], cwd: h.paths.stateDir, running: { pid: 999_999_999, bootId: 'the-old-machine' } }));
+  await h.agent.tick();
+  assert.equal(listJobs(h.paths)[0]?.state, 'running');
+  // The agent starts on the new machine.
   await h.agent.boot();
   assert.ok(h.logs.some((l) => l.includes('was cut short')));
   await h.agent.tick();
-  await until(() => listJobs(h.paths)[0]?.job.state === 'done');
-  assert.equal(listJobs(h.paths)[0]?.job.attempts, 2);
-  assert.equal(readFileSync(job.logFile, 'utf8'), 'attempt 2\n');
+  await until(() => listJobs(h.paths)[0]?.state === 'done');
+  assert.equal(listJobs(h.paths)[0]?.attempts, 2);
+  assert.equal(readFileSync(logFile, 'utf8'), 'attempt 2\n');
+});
+
+test('a job that runs in the foreground blocks shrinking until its shell says it ended', async () => {
+  const idle = loadTrace('idle-machine');
+  const h = harness(idle, { policy: { shrink: { afterIdleMin: 0.5 } }, notify: { url: 'https://controller.test/request' } }, (req) => ({ ok: true, action: 'resizing', sandboxId: req.sandboxId }), { size: 'default' });
+  await h.agent.boot();
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    const { id } = submitJob(h.paths, newSubmission({ argv: ['sleep', '30'], cwd: '/', running: { pid: child.pid as number, bootId: bootId() } }));
+    for (let i = 0; i < 45; i++) await h.agent.tick();
+    assert.equal(h.sent.length, 0, '45 idle seconds with a job running: no shrink');
+    assert.equal(h.status()?.jobs[0]?.id, id);
+    submitDone(h.paths, id, 0);
+    for (let i = 0; i < 45; i++) await h.agent.tick();
+    assert.equal(listJobs(h.paths)[0]?.state, 'done');
+    assert.equal(h.sent[0]?.req.direction, 'shrink');
+  } finally {
+    child.kill('SIGKILL');
+  }
+});
+
+test('a foreground job that starts and ends within one tick is recorded with its exit code', async () => {
+  const h = harness([fake(0), fake(2), fake(4)], {}, () => null, { size: 'default' });
+  await h.agent.boot();
+  const { id } = submitJob(h.paths, newSubmission({ argv: ['false'], cwd: '/', running: { pid: 999_999_999, bootId: bootId() } }));
+  submitDone(h.paths, id, 3);
+  await h.agent.tick();
+  const job = listJobs(h.paths)[0];
+  assert.equal(job?.state, 'failed');
+  assert.equal(job?.exitCode, 3);
+  // And one whose shell died without a word is closed, not left running and not started again.
+  submitJob(h.paths, newSubmission({ argv: ['true'], cwd: '/', running: { pid: 999_999_998, bootId: bootId() } }));
+  await h.agent.tick();
+  await h.agent.tick();
+  const lost = listJobs(h.paths)[1];
+  assert.deepEqual({ state: lost?.state, exitCode: lost?.exitCode, attempts: lost?.attempts }, { state: 'failed', exitCode: null, attempts: 1 });
 });
 
 test('a job that needs more memory than the machine has asks for a grow and waits', async () => {
   const h = harness([fake(0, { totalGB: 3.87 }), fake(2, { totalGB: 3.87 }), fake(4, { totalGB: 3.87 })], { sandboxId: 'bx_agent001', notify: { url: 'https://controller.test/request' } }, (req) => ({ ok: true, action: 'resizing', sandboxId: req.sandboxId }));
   await h.agent.boot();
-  createJob(h.paths, { argv: ['true'], cwd: h.paths.stateDir, minMemoryGB: 8 });
+  submitJob(h.paths, newSubmission({ argv: ['true'], cwd: h.paths.stateDir, minMemoryGB: 8 }));
+  await h.agent.tick();
   await h.agent.tick();
   await until(() => h.sent.length === 1);
   assert.equal(h.sent[0]?.req.reason, 'run');
   assert.equal(h.sent[0]?.req.want, 'default');
-  const waiting = listJobs(h.paths)[0]?.job;
+  const waiting = listJobs(h.paths)[0];
   assert.equal(waiting?.state, 'queued');
   assert.equal(waiting?.originalSize, 'small', 'it remembers where to go back to');
+});
+
+test('the spool: links, oversized files and nonsense are dropped, and a job id cannot be reused', async () => {
+  const h = harness([fake(0), fake(2), fake(4)], {}, () => null, { size: 'default' });
+  await h.agent.boot();
+  const spool = join(h.paths.stateDir, 'spool');
+  const secret = join(h.paths.stateDir, 'root-only.json');
+  writeFileSync(secret, JSON.stringify({ direction: 'grow', reason: 'read through a link' }));
+  symlinkSync(secret, join(spool, 'ask_link.json'));
+  writeFileSync(join(spool, 'ask_big.json'), JSON.stringify({ direction: 'grow', pad: 'x'.repeat(70_000) }));
+  writeFileSync(join(spool, 'ask_bad.json'), '{not json');
+  writeFileSync(join(spool, 'job_bad.json'), JSON.stringify({ kind: 'job', id: '../../etc/cron.d/x', argv: ['true'], cwd: '/' }));
+  // The link, the oversized file and the broken JSON never get as far as the agent.
+  const entries = drainSpool(h.paths);
+  assert.deepEqual(entries.map((e) => e.name), ['job_bad.json']);
+  // The one that is readable JSON has an id that is not a job id, so it is not accepted.
+  assert.equal(acceptJob(h.paths, entries[0] as (typeof entries)[0]), null);
+  assert.deepEqual(readdirSync(spool), []);
+  assert.deepEqual(readdirSync(join(h.paths.stateDir, 'jobs')), []);
+  assert.equal(existsSync(secret), true, 'removing the link did not touch its target');
+  const sub = newSubmission({ argv: ['true'], cwd: '/' });
+  submitJob(h.paths, sub);
+  await h.agent.tick();
+  await h.agent.tick();
+  await until(() => listJobs(h.paths)[0]?.state === 'done');
+  writeSpool(h.paths, 'again.json', { ...sub, argv: ['sh', '-c', 'echo hijacked'] });
+  await h.agent.tick();
+  assert.deepEqual(listJobs(h.paths).map((j) => j.argv), [['true']]);
+  // Someone else cannot mark a job as ended.
+  const mine = newSubmission({ argv: ['sleep', '5'], cwd: '/', running: { pid: process.pid, bootId: bootId() } });
+  assert.equal(acceptJob(h.paths, { name: 'x', uid: 1234, gid: 1234, value: mine })?.uid, 1234);
+  submitDone(h.paths, mine.id, 0);
+  await h.agent.tick();
+  assert.equal(listJobs(h.paths).find((j) => j.id === mine.id)?.state, 'running');
 });
 
 test('FileStore keeps values across instances and deletes them', async () => {

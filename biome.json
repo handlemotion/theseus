@@ -1,7 +1,13 @@
 {
 	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
 	"files": {
-		"includes": ["src/**", "test/**/*.ts", "scripts/**", "worker/**", "*.json"]
+		"includes": [
+			"src/**",
+			"test/**/*.ts",
+			"scripts/**",
+			"worker/**",
+			"*.json"
+		]
 	},
 	"formatter": {
 		"enabled": false
@@ -24,5 +30,10 @@
 	},
 	"assist": {
 		"enabled": false
+	},
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
 	}
 }

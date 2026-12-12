@@ -9,7 +9,7 @@ import type { Sample } from '../signals.ts';
 import { isSize, ladder, nextDown, nextUp, sizeFromMemTotalKb, sizeIndex, SIZES, SIZE_SPECS, smallestWithMemory, type Size } from '../sizes.ts';
 import { readJson, writeJsonAtomic } from './file-store.ts';
 import { cgroupPids, describeLeader, freezeGroup, listProcesses, pickGroup, type FrozenGroup } from './freeze.ts';
-import { ensureJobsDir, listJobs, MAX_ATTEMPTS, saveJob, startJob, wasInterrupted, type Job } from './jobs.ts';
+import { acceptJob, drainSpool, ensureJobDirs, listJobs, MAX_ATTEMPTS, saveJob, startJob, wasInterrupted, type Job, type JobDone } from './jobs.ts';
 import { bootId, hookResume, readFrozen, readLastOp, readPending, thawAll, writeFrozen } from './ops.ts';
 import { resolvePaths, type Paths } from './paths.ts';
 import { Sampler } from './sampler.ts';
@@ -51,6 +51,7 @@ export interface AgentOptions {
 
 /** A request a person made inside the sandbox (`theseus grow`), waiting in the spool for the agent. */
 export interface SpoolRequest {
+  kind?: 'ask';
   direction: 'grow' | 'shrink';
   want?: string;
   reason?: string;
@@ -119,13 +120,8 @@ export class Agent {
     mkdirSync(this.paths.runDir, { recursive: true });
     mkdirSync(this.paths.stateDir, { recursive: true });
     mkdirSync(join(this.paths.runDir, 'hold'), { recursive: true });
-    const spool = join(this.paths.stateDir, 'spool');
-    mkdirSync(spool, { recursive: true });
-    if (process.getuid?.() === 0) {
-      chmodSync(spool, 0o1777);
-      chmodSync(join(this.paths.runDir, 'hold'), 0o1777);
-    }
-    ensureJobsDir(this.paths);
+    if (process.getuid?.() === 0) chmodSync(join(this.paths.runDir, 'hold'), 0o1777);
+    ensureJobDirs(this.paths);
     // Processes that an earlier agent paused must not stay paused because that agent died.
     if (readFrozen(this.paths).length > 0) thawAll(this.paths, this.log);
 
@@ -203,7 +199,7 @@ export class Agent {
       current: size,
       canGrow: !atCeiling && (size ? nextUp(size, rungs) !== null : true),
       smaller: size ? nextDown(size, rungs) : null,
-      shrinkInhibited: holds.length > 0 || this.running.size > 0,
+      shrinkInhibited: holds.length > 0 || this.running.size > 0 || this.foregroundJobs() > 0,
     };
     const decision = step(this.engine, sample, this.policy, ctx);
     this.lastSample = sample;
@@ -338,30 +334,49 @@ export class Agent {
     if (typeof reply.action === 'string') this.handleReply(reply);
   }
 
+  /** Requests and jobs that people in the sandbox dropped in the spool. */
   private async drainSpool(now: number, size: Size | null): Promise<void> {
-    const dir = join(this.paths.stateDir, 'spool');
-    let names: string[];
-    try {
-      names = readdirSync(dir).filter((n) => n.endsWith('.json')).sort();
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      const spooled = readJson<SpoolRequest>(join(dir, name));
-      rmSync(join(dir, name), { force: true });
-      if (!spooled || (spooled.direction !== 'grow' && spooled.direction !== 'shrink')) continue;
-      if (this.policy.dryRun) {
-        this.log('dry run: would pass on a manual ' + spooled.direction + ' request');
+    // A short command can register and end within one tick. Take registrations first, so the
+    // note that it ended finds the job it is about.
+    const isJob = (e: { value: unknown }): boolean => (e.value as { kind?: unknown } | null)?.kind === 'job';
+    const entries = drainSpool(this.paths);
+    for (const entry of [...entries.filter(isJob), ...entries.filter((e) => !isJob(e))]) {
+      const value = entry.value as Record<string, unknown> | null;
+      if (!value || typeof value !== 'object') continue;
+      if (value['kind'] === 'job') {
+        const job = acceptJob(this.paths, entry);
+        if (job) this.log('job ' + job.id + ' ' + (job.state === 'running' ? 'registered' : 'queued') + ': ' + job.argv.join(' ').slice(0, 200));
         continue;
       }
-      this.log('passing on a manual ' + spooled.direction + ' request');
+      if (value['kind'] === 'job-done') {
+        const done = value as unknown as JobDone;
+        const job = listJobs(this.paths).find((j) => j.id === done.id);
+        // Only whoever started a job may say that it ended.
+        if (job && job.uid === entry.uid && job.state === 'running' && typeof done.exitCode === 'number') {
+          job.state = done.exitCode === 0 ? 'done' : 'failed';
+          job.exitCode = done.exitCode;
+          job.finishedAt = now;
+          job.pid = null;
+          saveJob(this.paths, job);
+        }
+        continue;
+      }
+      const direction = value['direction'];
+      if (direction !== 'grow' && direction !== 'shrink') continue;
+      const ask: SpoolRequest = { direction, want: typeof value['want'] === 'string' ? value['want'] : undefined, reason: typeof value['reason'] === 'string' ? value['reason'].slice(0, 100) : 'manual' };
+      if (this.policy.dryRun) {
+        this.log('dry run: would pass on a manual ' + ask.direction + ' request');
+        this.lastReply = { ok: true, action: 'dry_run', sandboxId: this.sandboxId ?? 'unknown', message: 'the agent is in dry-run mode; it would have passed this ' + ask.direction + ' request to the controller', at: now };
+        continue;
+      }
+      this.log('passing on a manual ' + ask.direction + ' request');
       await this.send({
         v: 1,
         id: newId('req'),
         sandboxId: this.sandboxId ?? 'unknown',
-        direction: spooled.direction,
-        reason: spooled.reason ?? 'manual',
-        want: isSize(spooled.want) ? spooled.want : undefined,
+        direction: ask.direction,
+        reason: ask.reason ?? 'manual',
+        want: isSize(ask.want) ? ask.want : undefined,
         at: now,
         evidence: { size },
       });
@@ -371,7 +386,7 @@ export class Agent {
   // --- jobs -----------------------------------------------------------------------------------
 
   private recoverJobs(): void {
-    for (const { job } of listJobs(this.paths)) {
+    for (const job of listJobs(this.paths)) {
       if (!wasInterrupted(job)) continue;
       if (job.retry && job.attempts < MAX_ATTEMPTS) {
         this.log('job ' + job.id + ' (' + job.argv.join(' ') + ') was cut short; it will run again');
@@ -387,7 +402,7 @@ export class Agent {
   }
 
   private startQueuedJobs(sample: Sample, size: Size | null): void {
-    for (const { job, uid, gid } of listJobs(this.paths)) {
+    for (const job of listJobs(this.paths)) {
       if (job.state !== 'queued' || this.running.has(job.id)) continue;
       const haveGB = sample.memTotalKb / (1024 * 1024);
       if (job.minMemoryGB && haveGB < job.minMemoryGB * 0.9) {
@@ -406,8 +421,28 @@ export class Agent {
       }
       this.running.add(job.id);
       this.log('starting job ' + job.id + ': ' + job.argv.join(' '));
-      startJob(this.paths, job, { uid, gid }, (done) => this.jobEnded(done));
+      startJob(this.paths, job, (done) => this.jobEnded(done));
     }
+  }
+
+  /** Jobs that run in somebody's shell, not as children of the agent. They block shrinking just the same. */
+  private foregroundJobs(): number {
+    let alive = 0;
+    for (const job of listJobs(this.paths)) {
+      if (job.state !== 'running' || this.running.has(job.id)) continue;
+      if (!wasInterrupted(job)) {
+        alive += 1;
+      } else if (job.bootId === bootId()) {
+        // Its process is gone on this same machine and nobody said how it ended (the shell was
+        // killed, say). That is not a resize, so it is not started again.
+        job.state = 'failed';
+        job.exitCode = null;
+        job.finishedAt = this.now();
+        job.pid = null;
+        saveJob(this.paths, job);
+      }
+    }
+    return alive;
   }
 
   private jobEnded(job: Job): void {
@@ -437,7 +472,7 @@ export class Agent {
       lastReply: this.lastReply,
       frozen: readFrozen(this.paths),
       holds,
-      jobs: listJobs(this.paths).filter(({ job }) => job.state === 'queued' || job.state === 'running').map(({ job }) => ({ id: job.id, state: job.state, argv: job.argv })),
+      jobs: listJobs(this.paths).filter((job) => job.state === 'queued' || job.state === 'running').map((job) => ({ id: job.id, state: job.state, argv: job.argv })),
     };
   }
 

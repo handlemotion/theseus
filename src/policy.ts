@@ -85,7 +85,10 @@ export type DeepPartial<T> = T extends (infer U)[]
 
 export type PolicyInput = DeepPartial<Policy>;
 
-/** Names that must stay alive for boat to snapshot and for you to log in. Matched as prefixes of the process name. */
+/**
+ * What must stay alive for boat to snapshot and for you to log in. Each entry is matched as a
+ * prefix of the process name and of the program or script on its command line.
+ */
 export const DEFAULT_PROTECT: readonly string[] = [
   'systemd',
   'sshd',
