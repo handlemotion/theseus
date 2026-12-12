@@ -432,14 +432,15 @@ test('a foreground job that starts and ends within one tick is recorded with its
   const { id } = submitJob(h.paths, newSubmission({ argv: ['false'], cwd: '/', running: { pid: 999_999_999, bootId: bootId() } }));
   submitDone(h.paths, id, 3);
   await h.agent.tick();
-  const job = listJobs(h.paths)[0];
+  const job = listJobs(h.paths).find((j) => j.id === id);
   assert.equal(job?.state, 'failed');
   assert.equal(job?.exitCode, 3);
   // And one whose shell died without a word is closed, not left running and not started again.
-  submitJob(h.paths, newSubmission({ argv: ['true'], cwd: '/', running: { pid: 999_999_998, bootId: bootId() } }));
+  const second = submitJob(h.paths, newSubmission({ argv: ['true'], cwd: '/', running: { pid: 999_999_998, bootId: bootId() } }));
   await h.agent.tick();
   await h.agent.tick();
-  const lost = listJobs(h.paths)[1];
+  // Looked up by id: two jobs made in the same millisecond have no fixed order by time alone.
+  const lost = listJobs(h.paths).find((j) => j.id === second.id);
   assert.deepEqual({ state: lost?.state, exitCode: lost?.exitCode, attempts: lost?.attempts }, { state: 'failed', exitCode: null, attempts: 1 });
 });
 
