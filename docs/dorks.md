@@ -1,194 +1,67 @@
-# Using theseus from Dorks
+# How Dorks uses theseus
 
-Dorks runs each worker in its own boat sandbox. This document describes how Dorks can use theseus as a library, so that a worker's box starts on `small` and grows when a step runs out of memory.
-
-I wrote it from inside a Dorks worker box, without access to the Dorks source. Three things below are what I saw on that box on 2026-12-12; the rest is a proposal, and the names I use for Dorks internals ("the Worker", "the box object") are placeholders.
-
-- `dorks-bridge` is a Node process started through boat's command API. It is not a systemd service, so nothing brings it back after a resume except whatever started it the first time.
-- The agent harness (`claude`) is a child of the bridge and shares its process group.
-- Each command the harness runs gets a process group of its own.
+Dorks runs each worker in its own boat sandbox and uses theseus so that a box starts on its build's size and grows when a step runs short of memory. An earlier version of this page was a proposal written without the Dorks source. This one describes what Dorks ships, in [handlemotion/dorks](https://github.com/handlemotion/dorks) (`docs/resize.md` there has the Dorks side in full).
 
 ## The shape
 
 | Part | Where | What it does |
 | - | - | - |
-| Controller | The Dorks cloud Worker, which already holds the boat API key | Decides whether a resize may happen, then stops and resumes the box |
-| Agent | The box, as a systemd service | Watches memory, asks for a resize |
+| Controller | The Dorks cloud Worker, which holds the team's boat API key | Decides whether a resize may happen, then stops and resumes the box |
+| Sampler and decision engine | Inside the bridge process in the box | Watch memory, ask for a resize |
 | Hooks | The Worker and the bridge | Save the turn before the stop, carry it on after the resume |
 
-The boat key stays in the Worker. The box never sees it, which is also what boat requires for a sandbox with a network policy.
+The boat key stays in the Worker. The box never sees it.
 
-## Where the controller runs
+## What differs from the proposal
 
-Put one `Controller` in the Durable Object that owns a box (or add one keyed by sandbox id if there is none). A Durable Object fits for three reasons. theseus needs exactly one writer per sandbox, and a Durable Object is single-threaded. The resize record has to survive a restart, and the object has storage. A resize outlasts the 30 seconds a Worker may keep running after it answered, and an alarm has no such limit.
+### The library is vendored
 
-```ts
-import { Controller, createBoatClient, type StateStore } from "@handlemotion/theseus";
+`@dorks/core` is published to npm from a public repository, and theseus is private and unpublished, so a git dependency would not install for anyone outside the team. Dorks keeps a copy of `src/` (without `src/node` and the CLI) in `packages/core/src/theseus`, with the commit it came from in each file's first line. Issue #5 tracks publishing it.
 
-export class Box {
-  private controller: Controller;
+### There is no Durable Object
 
-  constructor(private ctx: DurableObjectState, private env: Env) {
-    const store: StateStore = {
-      get: async (key) => (await ctx.storage.get<string>(key)) ?? null,
-      put: (key, value) => ctx.storage.put(key, value),
-      delete: async (key) => void (await ctx.storage.delete(key)),
-    };
-    this.controller = new Controller({
-      boat: createBoatClient({ apiKey: env.BOAT_API_KEY }),
-      store,
-      policy: (sandboxId) => this.policyFor(sandboxId),     // see "The size setting"
-      hooks: this.hooks(),                                  // see "Hooks"
-      inBoxHooks: false,                                    // the bridge does this job
-      onEvent: (e) => this.recordResizeEvent(e),
-    });
-  }
+The Worker runs on D1 and a job queue. A resize is one job kind, `resize`, with its own generation. The job calls `controller.request` once and then `controller.advance` step by step, and can be retried or picked up by the Queue backup: a lease row in D1 keeps two runners apart, and `settle` is not needed because the job reads the stored record each step. The `StateStore` is a D1 table keyed like theseus's own keys (`sandbox:<id>`).
 
-  // The bridge forwards what the agent asks. Also call this when a command comes back oomKilled.
-  async onResizeRequest(req: ResizeRequest) {
-    const reply = await this.controller.request({ ...req, force: false });
-    if (reply.action === "resizing") await this.ctx.storage.setAlarm(Date.now());
-    return reply;                                           // send it back to the box
-  }
+### The agent is not a systemd service
 
-  async alarm() {
-    const { op, waitMs } = await this.controller.advance(this.sandboxId);
-    if (op && op.phase !== "done" && op.phase !== "failed") {
-      await this.ctx.storage.setAlarm(Date.now() + Math.max(waitMs, 250));
-    }
-  }
-}
-```
+The bridge already runs in every box and already has an authenticated channel to the Worker, so it runs theseus's `Sampler` and `step` in its own process and sends requests over its rpc route. Nothing is installed in the image, and `inBoxHooks` is `false`. The `theseus agent` and `theseus-hook` binaries are unused.
 
-`advance()` does one step and says how long to wait before the next, so each alarm is short. If the object is evicted or the deploy changes in the middle, the next alarm reads the saved step and carries on. A box is never left stopped because the Worker restarted.
+### The policy comes from the build
 
-## How a request gets from the box to the Worker
+`minSize` is the build's size. `maxSize` is one size up unless the build says otherwise, capped by `limitsView` of `GET /limits`. Dorks sets `maxResizesPerDay: 8`, `cooldownSec: 120`, `startReserve: 10` and `payForStarts: false`.
 
-The agent can hand a request to a command instead of posting it to a URL. That keeps everything on the connection the bridge already has: no new public endpoint, no shared secret, and it works when the box has an outbound `deny` policy.
+### Shrinking is not theseus's job here
 
-```json
-{
-  "sandboxId": "bx_abc12345",
-  "notify": { "command": "dorks-bridge theseus-request" },
-  "policy": { "freeze": { "enabled": true, "protect": ["systemd", "sshd", "ascii-", "boat", "theseus", "dockerd", "containerd", "dbus-daemon", "agetty", "login", "Xorg", "dorks-bridge", "claude", "codex"] } }
-}
-```
+Dorks never shrinks a box mid-turn. A worker's box is stopped when the worker sleeps anyway, so the Worker resumes a sleeping box on the build's size at the next wake, which costs no extra start. `shrink.afterIdleMin` is set to a day so the controller never proposes it.
 
-`dorks-bridge theseus-request` (to be written) reads one JSON request on stdin and sends it up. When the Worker answers, the bridge runs `theseus ack` with the reply on stdin, so the agent stops asking after a refusal and lets paused processes run again.
+### Requests are checked before they are accepted
 
-Dorks does not need the agent for every signal. boat's command API reports `oomKilled: true` on a command that the kernel killed. If Dorks runs a step through that API and sees it, it can call `controller.request({ sandboxId, direction: "grow", reason: "oom_kill", urgent: true })` right there and then run the step again on the bigger box.
-
-If the bridge is down, `controller.poll(sandboxId)` reads the agent's status file through boat's command API. A heartbeat that already exists could call it.
+The Worker calls `request({dryRun: true})` to answer the bridge at once (`resizing` or `refused` with the reason), marks the session, and only then queues the job that makes the real request.
 
 ## Hooks: how a turn survives a resize
 
-A grow in the middle of a turn ends the harness, the bridge and the command that was running. Files survive, and that includes the harness's own session files under the home folder. So the turn can continue, as long as the Worker knows what was in flight and starts things again in the right order.
+- `beforeStop`: the Worker sends the bridge a `checkpoint` command and waits up to 8 seconds (3 when the request was urgent) for its answer. The bridge writes the agent session id, the turn's last text and any held command to a file in its state directory.
+- `afterResume` with `sameMachine: true` (boat handed back the machine, or refused the new size): the Worker sends `restore` and the bridge drops the checkpoint. Nothing restarted.
+- `afterResume` on a new machine: the Worker starts the bridge, which finds the checkpoint on disk, resumes the agent session and sends it a note that the machine moved and which command to run again. If no checkpoint was saved, the Worker says so in its configure answer and the bridge sends the note anyway.
+- `onAbort`: same as the same-machine case.
 
-```ts
-hooks() {
-  return {
-    beforeStop: async ({ sandboxId, from, to, reason }) => {
-      // 1. Tell the bridge. It stops handing new tool calls to the harness, asks the harness to
-      //    interrupt so the session is flushed to disk, and reports the session id, the turn id
-      //    and the command that was running.
-      const inFlight = await this.bridge.prepareForResize({ from, to, reason });
-      // 2. Keep that in the object's storage. The bridge will not be there to ask later.
-      await this.ctx.storage.put("resize:inFlight", inFlight);
-      // 3. Show it. The worker's row says "Growing to 8 GB", not "disconnected".
-      await this.setStatus("resizing", { from, to, reason });
-    },
+The known heavy steps (installs, typechecks, test suites, builds, headless browsers) do not wait for pressure. The bridge's Claude Code `PreToolUse` hook sees the command, asks for a box with at least 8 GB (`minMemoryGB`) and holds the command until the machine has moved. This replaces `theseus run --min-gb`, which would need the boat key in the box.
 
-    afterResume: async ({ sandboxId, from, to, resized }) => {
-      // 4. Start the bridge the way Dorks starts it after any resume.
-      await this.startBridge(sandboxId);
-      // 5. Restart the services Dorks manages in the box (previews, dev servers).
-      await this.bridge.restartManagedServices();
-      // 6. Resume the same agent session and tell it what happened.
-      const inFlight = await this.ctx.storage.get("resize:inFlight");
-      if (inFlight?.turnId) {
-        await this.bridge.resumeTurn(inFlight.sessionId, resized
-          ? `The box ran out of memory while running \`${inFlight.command}\` and was moved from ${from} to ${to}. ` +
-            `That command did not finish and every process was restarted. Files are intact. Run it again and continue.`
-          : `The box ran out of memory while running \`${inFlight.command}\`. A bigger box was not available, so it was ` +
-            `restarted on ${from}. Every process was restarted. Try a lighter way to do this step.`);
-      }
-      await this.ctx.storage.delete("resize:inFlight");
-      await this.setStatus("running");
-    },
+## Measured through Dorks
 
-    onAbort: async ({ why }) => {
-      // The stop never happened. Let the harness carry on where it was.
-      await this.bridge.cancelResize(why);
-      await this.ctx.storage.delete("resize:inFlight");
-      await this.setStatus("running");
-    },
+Real boat, $20 plan, December 2026, three runs of Dorks's `apps/cloud/scripts/resize-e2e.mjs`:
 
-    // A shrink restarts everything too, so only do it when nothing is going on.
-    canShrink: async () => !(await this.turnInFlight()) && !(await this.previewOpen()),
-  };
-}
-```
+| Step | Time |
+| - | - |
+| Checkpoint written after the request | 0.7 to 1.1 s |
+| Request to the box ready on `default` | 8.8 to 14.6 s |
+| Bridge start to ready on the new machine | 1.6 to 2.1 s |
+| Wake of a sleeping box on `small` again | 3.3 to 4.8 s |
 
-Notes on these.
+In each run the agent's turn carried on without a user message and a message sent during the resize was answered after it.
 
-The message in step 6 matters as much as the resize. Without it the agent sees a dead command and may decide the task failed. With it the agent knows the cause is gone and what to repeat.
+## Still open
 
-`resized: false` is the case where boat refused the bigger size at the last moment and theseus brought the box back on its old size. The work was still interrupted, so the session still has to be resumed.
-
-`canShrink` is why Dorks should shrink between turns only. theseus's own idle rule (15 minutes of low memory and CPU) does not know that a user is looking at a preview.
-
-I set `inBoxHooks: false` in the sketch because the bridge does the checkpoint work. If some of it is easier as a script in the box, leave the option on and put executables in `/etc/theseus/hooks/checkpoint.d` and `resume.d`; both kinds of hook run.
-
-Making the bridge an enabled systemd service would remove step 4: boat starts enabled services again on every resume. It would also make the bridge come back after an auto-stop and a manual resume, which I assume the Worker handles today.
-
-### Pausing the heavy process
-
-The config above turns `freeze` on, and I think Dorks is a good fit for it. The heavy processes in a worker box are batch jobs (installs, typechecks, test runs), and each command the harness runs has its own process group, so the agent pauses the test run and leaves the harness and the bridge alone. The `protect` list names them anyway; it is matched against the program on the command line as well as the process name, because every Node program shows up as `MainThread`.
-
-What the pause buys is order. The kernel does not get to kill the bridge or the harness instead of the test run, and `prepareForResize` talks to a bridge that still answers. It does not save the test run, which ends with the old machine.
-
-## The size setting
-
-Today the owner picks one size per build. With theseus that setting becomes the floor, and a second, optional setting is the ceiling.
-
-| Owner's setting | `minSize` | `maxSize` |
-| - | - | - |
-| Size `small`, no ceiling set | `small` | `default` |
-| Size `default`, no ceiling set | `default` | `default`, so the box never resizes |
-| Size `small`, "may grow to `large`" | `small` | `large` |
-| Autoscaling off | the size | the size |
-
-```ts
-policyFor(sandboxId: string): PolicyInput {
-  const build = this.build;                      // the owner's settings for this box's build
-  const floor = build.size;                      // "small" | "default" | "large" | "xlarge"
-  const ceiling = !build.autoscale ? floor : build.maxSize ?? (floor === "small" ? "default" : floor);
-  return {
-    minSize: floor,
-    maxSize: ceiling,
-    dryRun: build.autoscale === "report-only",
-    startReserve: 50,
-    freeze: { enabled: true, protect: DORKS_PROTECT },
-  };
-}
-```
-
-The default ceiling for a `small` build is `default`, one step up. `large` and `xlarge` cost more and need a bigger boat plan, so the owner has to choose them. If they choose `large` on a plan that does not have it, theseus reads that from boat's `/limits` and refuses the grow before it stops anything; the settings page can call `controller.status()` and show boat's own reason next to the option.
-
-If the owner raises the floor, existing boxes are below it. Call `controller.grow(sandboxId, { want: floor })` at the next turn boundary.
-
-`startReserve: 50` is higher than theseus's default of 10 on purpose. Every resize costs one boat start, and starts are shared by the whole account: on the $20 plan there are 60 an hour and 200 a day for every create, resume and resize together. The reserve keeps autoscaling from using the starts that new workers need. Each box also has its own budget of 12 resizes per 24 hours.
-
-## Rolling it out
-
-1. Ship with `dryRun: true` for every build. Log `onEvent`. After a week the log says how often boxes would have grown, for which reasons, and how many starts that would have cost.
-2. Turn it on for builds on `small`, with the ceiling at `default`.
-3. Add the ceiling setting to the build page.
-
-## What is not known yet
-
-I could not run theseus against the real boat API, because I had no key. Before step 2 someone should grow and shrink one throwaway box by hand (`theseus grow <id>`, `theseus shrink <id>`) and write down:
-
-- How long a stop takes and how long the resume takes, on a box the size of a real worker's.
-- That the bridge comes back after a resume onto a different size the same way it does after a normal resume.
-- That boat's error bodies for a refused size and a full start limit match what theseus expects (`machine_class_plan_required`, `type_too_small`, `rate_limited` with `Retry-After`).
+- `rate_limited` with Retry-After, `type_too_small` and a stop boat cannot finish have not been seen against real boat, through Dorks or directly.
+- The end-to-end run starts the bridge on the test machine. A bridge baked into a Dorks base snapshot restoring a turn in its own box needs a new snapshot.
+- Codex and Antigravity have no command hook in the bridge, so they grow on pressure only.

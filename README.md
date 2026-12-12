@@ -181,7 +181,7 @@ The controller is whatever holds the API key and calls boat. There are four ways
 
 `worker/` is the same receiver as a Cloudflare Worker, with its state in KV and a cron every minute that finishes what a request could not. A Worker may keep working for 30 seconds after it answers, so a slow resize can leave a sandbox stopped for up to a minute until the cron comes round.
 
-A host app can be the controller itself through the library; see [As a library](#as-a-library). [docs/dorks.md](docs/dorks.md) works that out for Dorks, with the controller in a Durable Object.
+A host app can be the controller itself through the library; see [As a library](#as-a-library). [docs/dorks.md](docs/dorks.md) describes how Dorks does it, with the controller in its cloud Worker's job queue and the sampler inside its bridge.
 
 A sandbox that started with a boat network policy can only call the boat API as itself, and an outbound `deny` policy blocks the POST to your receiver. Pull mode works there, because the controller calls boat and nothing has to leave the sandbox.
 
