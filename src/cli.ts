@@ -12,7 +12,7 @@ import { createHandler } from './handler.ts';
 import { resolvePolicy, PolicyError, type Policy, type PolicyInput } from './policy.ts';
 import { newId, type ControllerReply } from './protocol.ts';
 import { parseTrace } from './signals.ts';
-import { isSize, ladder, nextDown, nextUp, sizeFromMemTotalKb, SIZE_SPECS, type Size } from './sizes.ts';
+import { isSize, ladder, nextDown, nextUp, sizeFromMemTotalKb, sizeIndex, SIZES, SIZE_SPECS, smallestWithMemory, type Size } from './sizes.ts';
 import { Agent, loadConfig, VERSION, type AgentConfig, type AgentStatus, type SpoolRequest } from './node/agent.ts';
 import { FileStore, readJson, writeJsonAtomic } from './node/file-store.ts';
 import { createJob, ensureJobsDir, listJobs, saveJob } from './node/jobs.ts';
@@ -33,7 +33,7 @@ From outside the sandbox (reads the boat API key from BOAT_API_KEY):
 
 Inside the sandbox:
   theseus agent                          the daemon (systemd runs it)
-  theseus setup                          write config, hook folders and the systemd unit (root)
+  theseus setup [--remove]               write config, hook folders and the systemd unit (root)
   theseus status                         what the agent sees and what it would do
   theseus grow | shrink [--to SIZE]      ask the controller for a resize
   theseus run [--min-gb N] -- CMD        run CMD; it starts again if a resize cuts it short
@@ -84,6 +84,7 @@ interface Flags {
   size?: string;
   metrics?: boolean;
   'no-systemd'?: boolean;
+  remove?: boolean;
   help?: boolean;
   version?: boolean;
   'no-wait'?: boolean;
@@ -323,7 +324,20 @@ async function cmdInstall(id: string, flags: Flags): Promise<void> {
 
 // --- commands that run inside the sandbox ----------------------------------------------------
 
+function cmdRemove(): void {
+  if (process.getuid?.() !== 0) fail('run it as root (sudo theseus setup --remove)');
+  spawnSync('systemctl', ['disable', '--now', 'theseus.service'], { encoding: 'utf8' });
+  for (const f of ['/etc/systemd/system/theseus.service', '/usr/local/bin/theseus', '/usr/local/lib/theseus/theseus.mjs']) rmSync(f, { force: true });
+  spawnSync('systemctl', ['daemon-reload']);
+  const paths = resolvePaths();
+  out('theseus agent removed. Left in place: ' + paths.configFile + ', ' + paths.hooksDir + ' and ' + paths.stateDir);
+}
+
 function cmdSetup(flags: Flags): void {
+  if (flags.remove) {
+    cmdRemove();
+    return;
+  }
   if (process.getuid?.() !== 0) fail('setup writes to /etc and /usr/local: run it as root (sudo theseus setup)');
   const paths = resolvePaths();
   for (const d of ['checkpoint.d', 'resume.d', 'abort.d']) mkdirSync(join(paths.hooksDir, d), { recursive: true });
@@ -438,6 +452,10 @@ async function cmdRunLocal(command: string[], flags: Flags): Promise<void> {
     return !!s && Date.now() - s.at < 30_000;
   })();
   if (!bigEnough) {
+    const want = smallestWithMemory(minGb ?? 0, SIZES);
+    if (!want) fail('no boat size has ' + minGb + ' GB of RAM (the biggest, xlarge, has 32)');
+    const max = readAgentStatus()?.maxSize;
+    if (max && sizeIndex(want) > sizeIndex(max)) fail(minGb + ' GB needs the ' + want + ' size, and this sandbox may only grow to ' + max + ' (maxSize)', 3);
     if (!agentUp) fail('this machine has ' + haveGb.toFixed(1) + ' GB and no theseus agent to ask for more. From outside: theseus run <sandbox id> --min-gb ' + minGb + ' -- ...');
     const job = createJob(paths, { argv: command, cwd: process.cwd(), minMemoryGB: minGb, retry: !flags['no-retry'], shrinkAfter: !flags['no-shrink'], keepEnv: flags.env });
     out('queued as ' + job.id + ': this machine has ' + haveGb.toFixed(1) + ' GB, the command wants ' + minGb + '.');
@@ -620,6 +638,7 @@ export async function main(argv: string[]): Promise<void> {
       size: { type: 'string' },
       metrics: { type: 'boolean' },
       'no-systemd': { type: 'boolean' },
+      remove: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean', short: 'v' },
     },

@@ -352,6 +352,7 @@ export class Agent {
       if (!spooled || (spooled.direction !== 'grow' && spooled.direction !== 'shrink')) continue;
       if (this.policy.dryRun) {
         this.log('dry run: would pass on a manual ' + spooled.direction + ' request');
+        this.lastReply = { ok: true, action: 'dry_run', sandboxId: this.sandboxId ?? 'unknown', message: 'the agent is in dry-run mode; it would have passed this ' + spooled.direction + ' request to the controller', at: now };
         continue;
       }
       this.log('passing on a manual ' + spooled.direction + ' request');

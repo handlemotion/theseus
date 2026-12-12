@@ -190,6 +190,16 @@ test('a protected name anywhere in a group protects the whole group', () => {
   assert.equal(g?.pgid, 8000);
 });
 
+test('the protect list also matches the command line, because every Node program is named "MainThread"', () => {
+  const table: ProcInfo[] = [
+    { ...P(100, 100, 'MainThread', 500), argv: ['node', 'dorks-bridge'] },
+    { ...P(200, 200, 'MainThread', 400), argv: ['node', 'vitest'] },
+  ];
+  const opts = { selfPid: 1, usedKb: 1000 * 1024, minSharePct: 10 };
+  assert.equal(pickGroup(table, { ...opts, protect: DEFAULT_PROTECT })?.pgid, 100);
+  assert.equal(pickGroup(table, { ...opts, protect: [...DEFAULT_PROTECT, 'dorks-bridge'] })?.pgid, 200);
+});
+
 test('pickGroup gives up when the heaviest group is not worth pausing, and honours a pid filter', () => {
   assert.equal(pick({ usedKb: 16_000 * 1024 }), null, '1.8 GB of 16 GB is under the 25% share');
   assert.equal(pick({ only: new Set([8000]), minSharePct: 1 })?.pgid, 8000);

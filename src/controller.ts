@@ -226,6 +226,16 @@ export class Controller {
     return out;
   }
 
+  /**
+   * Carry every resize in progress as far as it will go in `budgetMs`. For a cron tick or an
+   * alarm that has limited time: whatever is not finished is picked up by the next call.
+   */
+  async settleAll(budgetMs = 25_000): Promise<ResizeOp[]> {
+    const ids = await this.activeIds();
+    const done = await Promise.all(ids.map((id) => this.settle(id, { timeoutMs: budgetMs }).catch(() => null)));
+    return done.filter((op): op is ResizeOp => op !== null);
+  }
+
   async grow(sandboxId: string, opts: Omit<RequestInput, 'sandboxId' | 'direction'> & { wait?: boolean } = {}): Promise<{ reply: ControllerReply; op: ResizeOp | null }> {
     return this.resizeNow({ force: true, reason: 'manual', ...opts, sandboxId, direction: 'grow' }, opts.wait !== false);
   }
@@ -524,7 +534,7 @@ export class Controller {
           op.fellBack = true;
           return this.to(rec, op, 'resume', 0);
         }
-        return { op, waitMs: 2000 };
+        return { op, waitMs: 1000 };
       }
 
       case 'resume': {
@@ -566,7 +576,7 @@ export class Controller {
           this.markStranded(rec, op, 'the sandbox has been starting for more than ' + policy.timeouts.resumeSec + ' s');
           await this.save(rec);
         }
-        return { op, waitMs: 2000 };
+        return { op, waitMs: 1000 };
       }
 
       case 'after': {
