@@ -110,6 +110,8 @@ export function pickGroup(procs: readonly ProcInfo[], options: PickOptions): Gro
 
 export interface FrozenGroup extends Group {
   at: number;
+  /** True when only `pids` were signalled and not the whole group. */
+  pidsOnly?: boolean;
   /** Command line and working directory of the group leader, so a resume hook can start it again. */
   cmdline: string[];
   cwd: string | null;
@@ -131,21 +133,36 @@ export function describeLeader(pgid: number, procRoot = '/proc'): { cmdline: str
   return { cmdline, cwd };
 }
 
-/** SIGSTOP every process of the group. The processes keep their memory; they just stop asking for more. */
-export function freezeGroup(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 'SIGSTOP');
-    return true;
-  } catch {
-    return false;
+function signal(pgid: number, pids: readonly number[] | null | undefined, sig: 'SIGSTOP' | 'SIGCONT'): boolean {
+  if (!pids) {
+    try {
+      process.kill(-pgid, sig);
+      return true;
+    } catch {
+      return false;
+    }
   }
+  let any = false;
+  for (const pid of pids) {
+    try {
+      process.kill(pid, sig);
+      any = true;
+    } catch {
+      // That one is gone already.
+    }
+  }
+  return any;
 }
 
-export function thawGroup(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 'SIGCONT');
-    return true;
-  } catch {
-    return false;
-  }
+/**
+ * SIGSTOP every process of the group. The processes keep their memory; they just stop asking for
+ * more. With `pids`, only those processes are signalled: when the agent watches one cgroup, a
+ * process group can reach outside it, and those members must be left alone.
+ */
+export function freezeGroup(pgid: number, pids?: readonly number[] | null): boolean {
+  return signal(pgid, pids, 'SIGSTOP');
+}
+
+export function thawGroup(pgid: number, pids?: readonly number[] | null): boolean {
+  return signal(pgid, pids, 'SIGCONT');
 }

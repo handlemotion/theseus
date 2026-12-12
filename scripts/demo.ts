@@ -52,7 +52,7 @@ const env = { ...process.env, THESEUS_ROOT: root, PATH: shim + ':' + process.env
 
 // The workload wants 1.5 GB. It is started in the cgroup, and started again by the resume hook.
 const jobLog = join(root, 'job.log');
-const startJob = 'sh -c \'echo $$ > ' + cg + '/cgroup.procs; exec ' + process.execPath + ' ' + join(repo, 'scripts/hog.mjs') + ' --rate 60 --max 1500 --hold 4\' >> ' + jobLog + ' 2>&1; echo "exit $?" >> ' + jobLog;
+const startJob = 'echo $$ > ' + cg + '/cgroup.procs; ' + process.execPath + ' ' + join(repo, 'scripts/hog.mjs') + ' --rate 60 --max 1500 --hold 4 >> ' + jobLog + ' 2>&1; echo "exit $?" >> ' + jobLog;
 writeFileSync(join(hooks, 'checkpoint.d/10-save'), '#!/bin/sh\necho "checkpoint before $THESEUS_DIRECTION $THESEUS_FROM -> $THESEUS_TO ($THESEUS_REASON)" > "$THESEUS_STATE_DIR/saved.txt"\n');
 writeFileSync(join(hooks, 'resume.d/10-restart'), '#!/bin/sh\necho "resumed on $THESEUS_SIZE, resized=$THESEUS_RESIZED; starting the job again" >> "$THESEUS_STATE_DIR/saved.txt"\nsetsid sh -c \'' + startJob.replace(/'/g, "'\\''") + '\' >/dev/null 2>&1 &\n');
 chmodSync(join(hooks, 'checkpoint.d/10-save'), 0o755);
@@ -151,10 +151,10 @@ while (Date.now() < deadline) {
     say('demo', 'the job is paused (process state T) at ' + usedMB() + ' MB; kernel OOM kills so far: ' + oomKills());
   }
   if (resumed && existsSync(jobLog)) {
-    // The first run ended with the machine (exit 137). The second one is the one that counts.
-    const runs = readFileSync(jobLog, 'utf8').match(/exit \d+/g) ?? [];
-    if (runs.length >= 2) {
-      result = 'the job, started again by the resume hook, ended with ' + runs[1] + ' after reaching 1500 MB';
+    // The first run ended with the machine and wrote nothing. This is the run the resume hook started.
+    const exit = /exit \d+/.exec(readFileSync(jobLog, 'utf8'));
+    if (exit) {
+      result = 'the job, started again by the resume hook, ended with ' + exit[0] + ' after reaching 1500 MB';
       break;
     }
   }

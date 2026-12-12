@@ -218,6 +218,20 @@ test('freezeGroup really stops a process group and thawGroup lets it run again',
     child.kill('SIGKILL');
   }
   assert.equal(freezeGroup(999_999_999), false);
+  // With a pid list only those processes are signalled, not the whole group.
+  const a = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const b = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const st = (p: number): string => parseProcStat(readFileSync('/proc/' + p + '/stat', 'utf8'))?.state ?? '?';
+    assert.equal(freezeGroup(a.pid as number, [b.pid as number]), true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual([st(a.pid as number), st(b.pid as number)], ['S', 'T']);
+    thawGroup(a.pid as number, [b.pid as number]);
+  } finally {
+    a.kill('SIGKILL');
+    b.kill('SIGKILL');
+  }
 });
 
 // --- the agent --------------------------------------------------------------------------------
